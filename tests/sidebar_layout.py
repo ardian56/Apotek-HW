@@ -16,9 +16,11 @@ try:
     assert ui.pixels(before, active) == bytes.fromhex('e7f3f1') * 4, 'Active medicine menu is not marked'
     x, y = ui.page_position(40, 20)
     content = f"700x90+{x}+{y}"
+    sidebar = f"144x250+26+{ui.nav_rows()['Obat']-15}"
     ui.click(90, ui.nav_rows()['Master data'])
     ui.expanded = None
     folded = ui.capture()
+    assert ui.pixels(folded, sidebar) != ui.pixels(before, sidebar), 'Mouse did not fold the master sidebar group'
     assert ui.pixels(folded, content) == ui.pixels(before, content), 'Folding sidebar changed the active page'
     ui.navigate('Penjualan')
     ui.page_click(1080, 41)
@@ -27,7 +29,7 @@ try:
     assert ui.pixels(cashier, active) == bytes.fromhex('e7f3f1') * 4, 'New sale lost the active menu marker'
     ui.page_click(1080,41)
     assert ui.pixels(ui.capture(), active) == bytes.fromhex('e7f3f1') * 4, 'Back to sales lost the active menu marker'
-    for name in ['Pembelian', 'Hutang', 'Piutang', 'Pembayaran', 'Retur', 'Suplier', 'Pelanggan',
+    for name in ['Pembelian', 'Hutang', 'Piutang', 'Riwayat pembayaran', 'Riwayat retur', 'Rekap kas', 'Suplier', 'Pelanggan',
                  'Sales', 'Operator', 'Stok opname', 'Kartu stok', 'Laporan', 'Pengaturan', 'Ringkasan']:
         ui.navigate(name)
         assert app.poll() is None, f'App stopped on {name}'
@@ -41,18 +43,42 @@ try:
     x11.XTranslateCoordinates.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)]
     x11.XResizeWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint, ctypes.c_uint]
     x11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XGetWindowProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                                      ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                                      ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte))]
     ui.xtest.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+
+    def window_pid(window):
+        atom = x11.XInternAtom(ui.display, b'_NET_WM_PID', 1)
+        if not atom:return None
+        actual_type,actual_format,count,remaining=ctypes.c_ulong(),ctypes.c_int(),ctypes.c_ulong(),ctypes.c_ulong()
+        data=ctypes.POINTER(ctypes.c_ubyte)()
+        result=x11.XGetWindowProperty(ui.display,window,atom,0,1,0,6,ctypes.byref(actual_type),ctypes.byref(actual_format),ctypes.byref(count),ctypes.byref(remaining),ctypes.byref(data))
+        pid=None
+        if result==0 and data and actual_format.value==32 and count.value==1:
+            pid=ctypes.cast(data,ctypes.POINTER(ctypes.c_ulong))[0]
+        if data:x11.XFree(data)
+        return pid
 
     def shell_window():
         root,parent,count=ctypes.c_ulong(),ctypes.c_ulong(),ctypes.c_uint()
-        children=ctypes.POINTER(ctypes.c_ulong)();found=None
+        children=ctypes.POINTER(ctypes.c_ulong)();found=None;windows=[]
         x11.XQueryTree(ui.display,x11.XDefaultRootWindow(ui.display),ctypes.byref(root),ctypes.byref(parent),ctypes.byref(children),ctypes.byref(count))
         for index in range(count.value):
             title=ctypes.c_char_p()
             if x11.XFetchName(ui.display,children[index],ctypes.byref(title)) and title.value:
+                windows.append((hex(children[index]), title.value.decode(errors='replace')))
                 if title.value.decode().endswith(' · Kasir'):found=children[index]
+            else:windows.append((hex(children[index]), None))
+            # FLTK recreates the fullscreen X window without its WM_NAME.
+            if window_pid(children[index])==app.pid:found=children[index]
             if title:x11.XFree(title)
         if children:x11.XFree(children)
+        if found is None:
+            print(f'Root windows: {windows}')
+            print(f'Application status: {app.poll()}')
         assert found is not None,'Main window disappeared'
         return found
 

@@ -1,5 +1,7 @@
 # Pemetaan referensi desktop iB Apotek
 
+Perbaikan operasional terbaru pada 18 Desember 2026 dan hasil regresinya tercatat pada [audit alur selain penjualan](non-sales-audit.md). Catatan pengujian bertanggal di bawah tetap menjadi riwayat adaptasi referensi.
+
 Sumber: sepuluh gambar yang diberikan pengguna di `/home/ardiand/Downloads/IB`. Seluruh gambar sudah diperiksa secara visual pada ukuran aslinya. Salinan tersedia di [references/ib](references/ib). Gambar 1–9 menampilkan iB Apotek 5 Solution 5.2; gambar 10 menampilkan 5.2.761.
 
 Referensi ini melengkapi [referensi video](video-reference.md). Hasil pemeriksaan transaksi, perbaikan identitas apotek, dan batas produksi tersedia pada [audit POS](pos-audit.md). Pilihan proyek tetap desktop Windows, antarmuka bersih dan ringan, database LAN, dan cadangan lokal. Perilaku fitur menjadi acuan; warna, ikon, bingkai, dan penumpukan jendela tidak perlu ditiru.
@@ -18,7 +20,7 @@ Lima tahap penyesuaian di bawah sudah diterapkan. Tabel temuan awal tetap disimp
 | 6 — Detail dan struk | Pratinjau struk berada di dalam aplikasi. Faktur tersimpan dapat dipratinjau dan dicetak ulang dari riwayat. Nama pelanggan/operator, diskon, ongkos, total, dan status retur ditampilkan. Simpan penjualan diikuti pertanyaan Ya/Tidak cetak; tombol dan shortcut cetak F4 pada kasir dihapus. Cetak ulang memakai faktur tersimpan tanpa menyimpan transaksi atau mengurangi stok lagi. |
 | 7 — Laporan per barang | Rincian faktur dikelompokkan per kode obat dengan jumlah, satuan, harga, penjualan neto, laba, pelanggan, dan total kelompok. Diskon faktur dialokasikan menurut subtotal barang; ongkos masuk laba faktur, bukan laba per barang. Faktur yang diretur tidak masuk laporan ini. |
 | 8 — Barcode | Tambah obat membuka pemilih dengan Ctrl/Shift atau Pilih semua hasil pencarian. Jumlah per obat, hapus, kosongkan daftar, ukuran/kolom label, dan DPI 203/300 tersedia. Lihat label membuka lembar putih dalam aplikasi dengan zoom 75–200%; tombol Cetak memakai dialog printer native. Ekspor HTML barcode dihapus. |
-| 9 — Menu baris obat | Shift memilih rentang baris; Ctrl menambah/membatalkan baris terpisah. Klik kanan mempertahankan pilihan bila baris yang diklik termasuk pilihan tersebut. Menu menyediakan edit, nonaktifkan, refresh, kartu stok, barcode, stok opname, isi barcode kemasan, dan batch/ED. Barcode dan nonaktifkan memakai daftar obat yang benar-benar dipilih. |
+| 9 — Menu baris obat | Shift memilih rentang baris; Ctrl menambah/membatalkan baris terpisah. Klik kanan mempertahankan pilihan bila baris yang diklik termasuk pilihan tersebut. Menu menyediakan edit, nonaktifkan, refresh, kartu stok, barcode, stok opname, daftarkan barcode kemasan, dan batch/ED. Barcode dan nonaktifkan memakai daftar obat yang benar-benar dipilih. |
 | 10 — Grafik bulanan | Pilih bulan `YYYY-MM` untuk grafik harian omzet dan laba, total bulan, serta pratinjau/cetak melalui browser. Grafik juga menampilkan laba negatif. |
 
 Antarmuka memakai tema FLTK terang yang sama pada kasir, master, dan dialog. Navigasi kemudian diubah menjadi sidebar sesuai permintaan pengguna: kelompok menu dapat dibuka-tutup, halaman aktif ditandai, dan akun berada di bawah. Tangkapan layar hasil penyesuaian tersedia di [referensi video](video-reference.md#pratinjau).

@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS product_batches (
     batch_no VARCHAR(50) NOT NULL,
     expired_date DATE NULL,
     stock INT NOT NULL DEFAULT 0,
+    quarantine_stock INT NOT NULL DEFAULT 0,
     buy_price DECIMAL(15, 2) NOT NULL DEFAULT 0,
     FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
     INDEX idx_batch_exp (expired_date),
@@ -156,6 +157,11 @@ CREATE TABLE IF NOT EXISTS purchases (
     supplier_id INT NOT NULL,
     operator_id INT NOT NULL,
     total_amount DECIMAL(15, 2) NOT NULL DEFAULT 0,
+    payment_type ENUM('TUNAI','KREDIT') NOT NULL DEFAULT 'TUNAI',
+    due_date DATE NULL,
+    paid_amount DECIMAL(15,2) NOT NULL DEFAULT 0,
+    discount DECIMAL(15,2) NOT NULL DEFAULT 0,
+    tax_percent DECIMAL(5,2) NOT NULL DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (supplier_id) REFERENCES suppliers(id),
     FOREIGN KEY (operator_id) REFERENCES users(id),
@@ -166,12 +172,16 @@ CREATE TABLE IF NOT EXISTS purchase_items (
     id INT AUTO_INCREMENT PRIMARY KEY,
     purchase_id INT NOT NULL,
     product_id INT NOT NULL,
+    product_code_snapshot VARCHAR(50) NULL,
+    product_name_snapshot VARCHAR(150) NULL,
     batch_no VARCHAR(50),
     expired_date DATE NULL,
     qty INT NOT NULL,
     conversion_qty INT NOT NULL DEFAULT 1,
     buy_price DECIMAL(15, 2) NOT NULL,
     subtotal DECIMAL(15, 2) NOT NULL,
+    batch_id INT NULL,
+    unit_name VARCHAR(30) NULL,
     FOREIGN KEY (purchase_id) REFERENCES purchases(id) ON DELETE CASCADE,
     FOREIGN KEY (product_id) REFERENCES products(id)
 ) ENGINE=InnoDB;
@@ -193,7 +203,10 @@ CREATE TABLE IF NOT EXISTS stock_cards (
     ref_no VARCHAR(50),
     qty_in INT NOT NULL DEFAULT 0,
     qty_out INT NOT NULL DEFAULT 0,
+    quarantine_in INT NOT NULL DEFAULT 0,
+    quarantine_out INT NOT NULL DEFAULT 0,
     balance_after INT NOT NULL,
+    operator_id INT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (product_id) REFERENCES products(id),
     INDEX idx_card_lookup (product_id, created_at)
@@ -224,11 +237,23 @@ CREATE TABLE IF NOT EXISTS returns (
     invoice_no VARCHAR(50) NOT NULL,
     total_amount DECIMAL(15,2) NOT NULL,
     refund_amount DECIMAL(15,2) NOT NULL,
+    refund_due DECIMAL(15,2) NOT NULL DEFAULT 0,
     reason TEXT NOT NULL,
     operator_id INT NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY idx_return_ref (ref_type,ref_id),
     FOREIGN KEY (operator_id) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS return_refunds (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    return_id INT NOT NULL,
+    amount DECIMAL(15,2) NOT NULL,
+    operator_id INT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (return_id) REFERENCES returns(id),
+    FOREIGN KEY (operator_id) REFERENCES users(id),
+    INDEX idx_return_refund (return_id,created_at)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS pending_purchases (
@@ -237,4 +262,33 @@ CREATE TABLE IF NOT EXISTS pending_purchases (
     cart_json LONGTEXT NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (operator_id) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+-- 8. REKAP KAS HARIAN (TIDAK MEWAJIBKAN BUKA/TUTUP KASIR)
+CREATE TABLE IF NOT EXISTS cash_days (
+    day DATE PRIMARY KEY,
+    opening DECIMAL(15,2) NOT NULL DEFAULT 0,
+    opening_by INT NULL,
+    opening_at DATETIME NULL,
+    revision BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    actual DECIMAL(15,2) NULL,
+    expected_at_count DECIMAL(15,2) NULL,
+    counted_revision BIGINT UNSIGNED NULL,
+    counted_at DATETIME NULL,
+    counted_by INT NULL,
+    FOREIGN KEY (opening_by) REFERENCES users(id),
+    FOREIGN KEY (counted_by) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS cash_movements (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    day DATE NOT NULL,
+    direction ENUM('IN','OUT') NOT NULL,
+    amount DECIMAL(15,2) NOT NULL,
+    reason VARCHAR(250) NOT NULL,
+    operator_id INT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (day) REFERENCES cash_days(day),
+    FOREIGN KEY (operator_id) REFERENCES users(id),
+    INDEX idx_cash_day (day,id)
 ) ENGINE=InnoDB;

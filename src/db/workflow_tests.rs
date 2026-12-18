@@ -1,0 +1,200 @@
+use super::{cash, operations as o, queries as q, stock};
+use crate::gui::views::master_crud::{master_rows, set_master_active};
+use mysql::{prelude::*, Pool};
+
+#[test]
+#[ignore = "Run tests/database_workflow.py on a temporary /tmp MariaDB"]
+fn database_non_sales_workflow() {
+    let socket = std::env::var("APOTEK_TEST_SOCKET").unwrap();
+    assert!(socket.starts_with("/tmp/apotek-test-db-"));
+    let opts = mysql::OptsBuilder::new().user(Some("root")).socket(Some(socket));
+    let root = Pool::new(opts.clone()).unwrap();
+    let name = format!("apotek_workflow_test_{}", std::process::id());
+    root.get_conn().unwrap().query_drop(format!("CREATE DATABASE `{name}` CHARACTER SET utf8mb4")).unwrap();
+    struct Cleanup(Pool, String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { let _=self.0.get_conn().and_then(|mut c|c.query_drop(format!("DROP DATABASE `{}`",self.1))); }
+    }
+    let _cleanup=Cleanup(root,name.clone());
+    let pool=Pool::new(opts.db_name(Some(name))).unwrap();
+    q::auto_migrate(&pool).unwrap();
+    let mut conn=pool.get_conn().unwrap();
+    let today=chrono::Local::now().date_naive();
+    let day=today.to_string();
+    let due=(today+chrono::Duration::days(30)).to_string();
+    let expiry=(today+chrono::Duration::days(365)).to_string();
+    let input=q::NewProductInput {code:"000123456789".into(),name:"Obat audit".into(),category:"Audit".into(),supplier_id:Some(1),base_unit:"Tablet".into(),purchase_unit:"Strip".into(),min_stock:5,buy_price:100.0,units:vec![("Tablet".into(),1,1000.0),("Strip".into(),10,9500.0),("Box".into(),100,90000.0)],batch_no:String::new(),expired_date:None,initial_stock:0};
+    let id=q::insert_product_for_operator(&pool,&input,1).unwrap();
+    assert_eq!(q::get_product_by_id(&pool,id).unwrap().unwrap().code,input.code);
+    let mut bad=input.clone(); bad.code="AUDIT-INVALID".into(); bad.units[0].1=2;
+    assert!(q::insert_product_for_operator(&pool,&bad,1).is_err());
+    let purchase=|invoice:&str,batch:&str,price:f64| o::Purchase {pending_id:None,invoice:invoice.into(),purchase_date:day.clone(),supplier:1,operator:1,credit:true,due:Some(due.clone()),discount:0.0,tax_percent:0.0,lines:vec![o::PurchaseLine {product_id:id,code:input.code.clone(),name:input.name.clone(),unit:"Strip".into(),conversion:10,qty:1,price,discount:0.0,batch:batch.into(),expiry:Some(expiry.clone())}]};
+
+    o::save_purchase(&pool,&purchase("LOT-A","SAME-LOT",1000.0)).unwrap();
+    o::save_purchase(&pool,&purchase("LOT-B","SAME-LOT",2000.0)).unwrap();
+    let lot=stock::lots(&pool,Some(id)).unwrap().remove(0);
+    assert_eq!(lot.layers.len(),2); assert_eq!(lot.stock,20);
+    let costs:Vec<(i32,f64)>=conn.exec("SELECT id,buy_price FROM product_batches WHERE product_id=? ORDER BY id",(id,)).unwrap();
+    stock::save_opname(&pool,&lot,20,0,"Count same physical lot",1).unwrap();
+    assert_eq!(stock::lots(&pool,Some(id)).unwrap()[0].stock,20);
+    assert_eq!(conn.exec::<(i32,f64),_,_>("SELECT id,buy_price FROM product_batches WHERE product_id=? ORDER BY id",(id,)).unwrap(),costs);
+    assert!(stock::save_opname(&pool,&lot,20,0,"Kasir denied",2).is_err());
+    stock::save_opname(&pool,&lot,12,2,"Count normal and damaged",3).unwrap();
+    let counted=stock::lots(&pool,Some(id)).unwrap().remove(0);
+    assert_eq!((counted.stock,counted.quarantine),(12,2));
+    assert_eq!(counted.layers.iter().map(|l|l.stock).collect::<Vec<_>>(),[2,10]);
+    assert_eq!(counted.layers.iter().map(|l|l.quarantine).collect::<Vec<_>>(),[0,2]);
+    assert!(stock::save_opname(&pool,&lot,20,0,"Stale rejected",1).is_err());
+    let card:(i32,i32,i32)=conn.query_first("SELECT qty_out,quarantine_in,operator_id FROM stock_cards WHERE ref_no='Count normal and damaged'").unwrap().unwrap();
+    assert_eq!(card,(8,2,3));
+    o::save_purchase(&pool,&purchase("LOT-C","SAME-LOT",3000.0)).unwrap();
+    assert!(stock::save_opname(&pool,&counted,12,2,"New receipt rejected",1).is_err());
+    let changed=stock::lots(&pool,Some(id)).unwrap().remove(0);
+    conn.exec_drop("UPDATE product_batches SET stock=stock+1 WHERE id=?",(changed.layers[0].id,)).unwrap();
+    conn.exec_drop("UPDATE product_batches SET stock=stock-1 WHERE id=?",(changed.layers[1].id,)).unwrap();
+    assert!(stock::save_opname(&pool,&changed,changed.stock as i32,2,"Net zero changed layers",1).is_err());
+    conn.query_drop("ALTER TABLE product_batches MODIFY batch_no VARCHAR(50) NULL").unwrap();
+    conn.exec_drop("INSERT INTO product_batches(product_id,batch_no,stock,buy_price) VALUES(?,NULL,3,100),(?,'',2,100)",(id,id)).unwrap();
+    let unnamed=stock::lots(&pool,Some(id)).unwrap().into_iter().find(|l|l.batch.is_empty()).unwrap();
+    assert_eq!(unnamed.stock,5); assert_eq!(unnamed.layers.len(),2);
+    stock::save_opname(&pool,&unnamed,5,0,"Null lot unchanged",1).unwrap();
+
+    assert_eq!(q::get_purchase_price(&pool,id,"Strip").unwrap(),Some(3000.0));
+    conn.exec_drop("UPDATE product_units SET conversion_qty=20 WHERE product_id=? AND unit_name='Strip'",(id,)).unwrap();
+    assert_eq!(q::get_purchase_price(&pool,id,"Strip").unwrap(),None);
+    assert!(o::save_purchase(&pool,&purchase("STALE-CONVERSION","OTHER",1000.0)).is_err());
+    conn.exec_drop("UPDATE product_units SET conversion_qty=10 WHERE product_id=? AND unit_name='Strip'",(id,)).unwrap();
+    conn.exec_drop("UPDATE products SET purchase_unit='Box' WHERE id=?",(id,)).unwrap();
+    assert!(o::save_purchase(&pool,&purchase("STALE-UNIT","OTHER",1000.0)).is_err());
+    conn.exec_drop("UPDATE products SET purchase_unit='Strip' WHERE id=?",(id,)).unwrap();
+    let snapshot_id:i32=conn.query_first("SELECT id FROM purchases WHERE invoice_no='LOT-A'").unwrap().unwrap();
+    let snapshot=o::invoice_details(&pool,false,snapshot_id).unwrap();
+    let mut renamed=input.clone(); renamed.name="New master name".into();
+    q::update_product_for_operator(&pool,id,&renamed,1).unwrap();
+    assert_eq!(o::invoice_details(&pool,false,snapshot_id).unwrap().items[0],snapshot.items[0]);
+
+    q::set_product_active(&pool,&[id],false,1).unwrap();
+    assert!(q::get_product_by_id(&pool,id).unwrap().is_none());
+    let (inactive,total)=q::product_page(Some(&pool),&q::ProductFilter {search:input.code.clone(),active:1,..Default::default()}).unwrap();
+    assert_eq!(total,1); assert_eq!(inactive[0].id,id);
+    assert!(!inactive[0].is_active);
+    let inventory=o::report(&pool,o::ReportKind::Stock,&day,&day).unwrap();
+    assert!(inventory.iter().any(|r|r[0]==id.to_string()&&r.last().unwrap()=="Nonaktif"));
+    let inactive_lot=stock::lots(&pool,Some(id)).unwrap().into_iter().find(|l|l.batch=="SAME-LOT").unwrap();
+    stock::save_opname(&pool,&inactive_lot,inactive_lot.stock as i32,inactive_lot.quarantine as i32,"Inactive physical count",1).unwrap();
+    assert!(q::set_product_active(&pool,&[id],true,2).is_err());
+    q::update_product_barcode_for_operator(&pool,id,"000999",1).unwrap();
+    q::set_product_active(&pool,&[id],true,3).unwrap();
+    assert_eq!(q::get_product_by_id(&pool,id).unwrap().unwrap().code,"000999");
+
+    let mut pending=purchase("PENDING-A","DRAFT",2000.0);
+    let source=o::save_pending_purchase(&pool,&pending).unwrap();
+    let mut case_only=pending.clone(); case_only.invoice="pending-a".into();
+    assert_eq!(o::save_pending_purchase(&pool,&case_only).unwrap(),source);
+    assert_eq!(serde_json::from_str::<o::Purchase>(&o::pending(&pool,1,true).unwrap()[0].1).unwrap().invoice,"pending-a");
+    pending.pending_id=Some(source); pending.invoice="PENDING-B".into();
+    assert_eq!(o::save_pending_purchase(&pool,&pending).unwrap(),source);
+    o::save_purchase(&pool,&pending).unwrap();
+    assert!(o::pending(&pool,1,true).unwrap().is_empty());
+    pending.invoice="PENDING-C".into();
+    assert!(o::save_purchase(&pool,&pending).is_err());
+    let mut first=purchase("COLLIDE-A","COLLIDE",1000.0);
+    let first_id=o::save_pending_purchase(&pool,&first).unwrap();
+    let other=purchase("COLLIDE-B","COLLIDE",1000.0);
+    let other_id=o::save_pending_purchase(&pool,&other).unwrap();
+    first.pending_id=Some(first_id); first.invoice="collide-b".into();
+    assert!(o::save_pending_purchase(&pool,&first).is_err());
+    assert!(o::save_purchase(&pool,&first).is_err());
+    assert_eq!(o::pending(&pool,1,true).unwrap().len(),2);
+    first.invoice="COLLIDE-A".into(); o::save_purchase(&pool,&first).unwrap();
+    assert_eq!(o::pending(&pool,1,true).unwrap().iter().map(|(id,_)|*id).collect::<Vec<_>>(),[other_id]);
+    let mut foreign=other.clone(); foreign.pending_id=Some(other_id); foreign.operator=3;
+    assert!(o::save_purchase(&pool,&foreign).is_err());
+
+    conn.query_drop("UPDATE suppliers SET is_active=0 WHERE id=1").unwrap();
+    assert!(!q::supplier_choices(&pool,None).unwrap().iter().any(|r|r.0==1));
+    assert!(q::supplier_choices(&pool,Some(1)).unwrap().iter().any(|r|r.0==1&&r.1.contains("nonaktif")));
+    q::update_product_for_operator(&pool,id,&renamed,1).unwrap();
+    assert_eq!(q::get_product_by_id(&pool,id).unwrap().unwrap().supplier_id,Some(1));
+    assert!(o::save_purchase(&pool,&purchase("INACTIVE-SUPPLIER","BAD",1000.0)).is_err());
+    set_master_active(&pool,"suppliers","1",true,1).unwrap();
+    assert!(q::supplier_choices(&pool,None).unwrap().iter().any(|r|r.0==1));
+
+    conn.exec_batch("INSERT INTO customers(name,phone,address) VALUES(?, '', '')",(0..601).map(|i|(format!("Audit-Customer-{i:03}"),))).unwrap();
+    let columns=["name","phone","address"];
+    let (rows,total,_)=master_rows(&pool,"customers",&columns,"Audit-Customer-000",0,Some(0)).unwrap();
+    assert_eq!(total,1); assert_eq!(rows[0][1],"Audit-Customer-000");
+    let customer=rows[0][0].clone();
+    let (rows,total,page)=master_rows(&pool,"customers",&columns,"Audit-Customer-",0,Some(5)).unwrap();
+    assert_eq!((rows.len(),total,page),(100,601,5));
+    set_master_active(&pool,"customers",&customer,false,2).unwrap();
+    assert_eq!(master_rows(&pool,"customers",&columns,"Audit-Customer-000",0,Some(0)).unwrap().1,0);
+    assert_eq!(master_rows(&pool,"customers",&columns,"Audit-Customer-000",1,Some(0)).unwrap().1,1);
+    set_master_active(&pool,"customers",&customer,true,2).unwrap();
+    assert!(set_master_active(&pool,"users","1",false,1).is_err());
+    assert!(set_master_active(&pool,"users","2",false,2).is_err());
+    set_master_active(&pool,"users","2",false,1).unwrap();
+    let mut denied=input.clone(); denied.code="DENIED-INACTIVE".into();
+    assert!(q::insert_product_for_operator(&pool,&denied,2).is_err());
+    assert!(q::update_product_barcode_for_operator(&pool,id,"DENIED",2).is_err());
+    assert!(q::import_suppliers_for_operator(&pool,&[vec!["DENIED".into(),"Supplier denied".into(),String::new(),String::new(),String::new(),String::new(),String::new()]],2).is_err());
+    set_master_active(&pool,"users","2",true,1).unwrap();
+    denied.initial_stock=1; denied.batch_no="INITIAL".into();
+    assert!(q::insert_product_for_operator(&pool,&denied,2).is_err());
+    let initial=q::insert_product_for_operator(&pool,&denied,3).unwrap();
+    assert_eq!(conn.exec_first::<i32,_,_>("SELECT operator_id FROM stock_cards WHERE product_id=? AND ref_no='STOK-AWAL'",(initial,)).unwrap(),Some(3));
+
+    let old=(today-chrono::Duration::days(100)).to_string();
+    let mut old_purchase=purchase("OLD-UNPAID","OLD",1000.0); old_purchase.purchase_date=old.clone();
+    o::save_purchase(&pool,&old_purchase).unwrap();
+    let all=o::ReportFilter {all_dates:true,search:"OLD-UNPAID".into(),..Default::default()};
+    let (old_rows,count)=o::report_page(Some(&pool),o::ReportKind::Debts,&day,&day,&all).unwrap();
+    assert_eq!(count,1); assert_eq!(old_rows[0][1],"OLD-UNPAID");
+    assert_eq!(o::report_page(Some(&pool),o::ReportKind::Debts,&day,&day,&o::ReportFilter {search:"OLD-UNPAID".into(),..Default::default()}).unwrap().1,0);
+    conn.exec_batch("INSERT INTO purchases(invoice_no,purchase_date,supplier_id,operator_id,total_amount,payment_type,paid_amount) VALUES(?, ?, 1, 1, 100, 'TUNAI',100)",(0..501).map(|n|(format!("REPORT-{n:03}"),day.clone()))).unwrap();
+    let report=o::ReportFilter {search:"REPORT-000".into(),..Default::default()};
+    let (found,count)=o::report_page(Some(&pool),o::ReportKind::Purchases,&day,&day,&report).unwrap();
+    assert_eq!(count,1); assert_eq!(found[0][1],"REPORT-000");
+    let report=o::ReportFilter {search:"REPORT-".into(),page:5,..Default::default()};
+    assert_eq!(o::report_page(Some(&pool),o::ReportKind::Purchases,&day,&day,&report).unwrap().0.len(),1);
+    assert_eq!(o::report_filtered(&pool,o::ReportKind::Purchases,&day,&day,&report).unwrap().len(),501);
+
+    let mut cash_purchase=purchase("CASH-REFUND","CASH-LOT",1000.0); cash_purchase.credit=false;
+    o::save_purchase(&pool,&cash_purchase).unwrap();
+    let cash_id:i32=conn.query_first("SELECT id FROM purchases WHERE invoice_no='CASH-REFUND'").unwrap().unwrap();
+    let cash_before=cash::recap(&pool,&day).unwrap().expected();
+    o::return_invoice_with_options(&pool,false,cash_id,"Supplier has not paid refund",1,o::ReturnOptions {restock:true,refund_now:0.0}).unwrap();
+    assert_eq!(cash::recap(&pool,&day).unwrap().expected(),cash_before);
+    let ret:(i32,f64,f64)=conn.query_first("SELECT id,refund_amount,refund_due FROM returns WHERE invoice_no='CASH-REFUND'").unwrap().unwrap();
+    assert_eq!((ret.1,ret.2),(0.0,1000.0));
+    assert!(o::settle_return_refund(&pool,ret.0,1001.0,1).is_err());
+    assert!(o::settle_return_refund(&pool,ret.0,100.0,2).is_err());
+    o::settle_return_refund(&pool,ret.0,400.0,1).unwrap();
+    assert_eq!(cash::recap(&pool,&day).unwrap().expected(),cash_before+400.0);
+    o::settle_return_refund(&pool,ret.0,600.0,1).unwrap();
+    assert_eq!(cash::recap(&pool,&day).unwrap().expected(),cash_before+1000.0);
+    assert!(o::settle_return_refund(&pool,ret.0,1.0,1).is_err());
+    let (returns,count)=o::report_page(Some(&pool),o::ReportKind::Returns,&day,&day,&o::ReportFilter {search:"CASH-REFUND".into(),..Default::default()}).unwrap();
+    assert_eq!(count,1); assert_eq!(returns[0][5].parse::<f64>().unwrap(),1000.0); assert_eq!(returns[0][7].parse::<f64>().unwrap(),0.0);
+
+    let mut sale=crate::db::demo::sales()[0].clone();
+    sale.id=0; sale.invoice_no="DAMAGED-SALE".into(); sale.sale_date=String::new(); sale.payment_type="TUNAI".into(); sale.customer_id=None; sale.salesperson_id=None; sale.doctor_id=None; sale.due_date=None;
+    sale.subtotal=1000.0; sale.discount=0.0; sale.shipping=0.0; sale.grand_total=1000.0; sale.paid_amount=1000.0; sale.change_amount=0.0; sale.operator_id=1;
+    sale.items=vec![crate::models::SaleItem {id:0,sale_id:0,product_id:id,product_code:renamed.code.clone(),product_name:renamed.name.clone(),unit_name:"Tablet".into(),qty:1,conversion_qty:1,qty_in_base:1,sell_price:1000.0,discount:0.0,subtotal:1000.0,batch_allocations:vec![]}];
+    let sale=q::save_sale_fefo(&pool,sale).unwrap();
+    let batch:i32=conn.exec_first("SELECT batch_id FROM sale_item_batches WHERE sale_item_id=?",(sale.items[0].id,)).unwrap().unwrap();
+    let before:(i32,i32)=conn.exec_first("SELECT stock,quarantine_stock FROM product_batches WHERE id=?",(batch,)).unwrap().unwrap();
+    assert!(o::return_invoice_with_options(&pool,true,sale.id,"Denied",2,o::ReturnOptions {restock:false,refund_now:0.0}).is_err());
+    o::return_invoice_with_options(&pool,true,sale.id,"Damaged item",1,o::ReturnOptions {restock:false,refund_now:0.0}).unwrap();
+    assert_eq!(conn.exec_first::<(i32,i32),_,_>("SELECT stock,quarantine_stock FROM product_batches WHERE id=?",(batch,)).unwrap(),Some((before.0,before.1+1)));
+    let card:(i32,i32)=conn.query_first("SELECT qty_in,quarantine_in FROM stock_cards WHERE ref_no='DAMAGED-SALE' AND ref_type='RETUR'").unwrap().unwrap();
+    assert_eq!(card,(0,1));
+    assert_eq!(o::report_page(Some(&pool),o::ReportKind::Returns,&day,&day,&o::ReportFilter {sales_only:true,..Default::default()}).unwrap().1,1);
+    let searched=o::report_page(Some(&pool),o::ReportKind::Sales,&day,&day,&o::ReportFilter {search:"Umum".into(),..Default::default()}).unwrap();
+    assert!(searched.0.iter().any(|r|r[1]=="DAMAGED-SALE"));
+    for kind in [o::ReportKind::Sales,o::ReportKind::Purchases,o::ReportKind::Receivables,o::ReportKind::Debts,o::ReportKind::Payments,o::ReportKind::Stock,o::ReportKind::StockCards,o::ReportKind::Returns,o::ReportKind::ProductSales,o::ReportKind::TopProducts,o::ReportKind::TopCustomers,o::ReportKind::Daily] {
+        o::report_page(Some(&pool),kind,&old,&day,&o::ReportFilter::default()).unwrap();
+    }
+    q::auto_migrate(&pool).unwrap();
+    assert_eq!(conn.exec_first::<i32,_,_>("SELECT COUNT(*) FROM purchase_items WHERE product_name_snapshot IS NULL",()).unwrap(),Some(0));
+}

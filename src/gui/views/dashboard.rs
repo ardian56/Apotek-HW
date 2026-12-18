@@ -38,7 +38,7 @@ fn load(pool: Option<&Pool>) -> Result<Data, String> {
         let mut conn = pool.get_conn().map_err(|e| e.to_string())?;
         let daily:Option<(f64,f64,u64)>=conn.query_first("SELECT COALESCE(SUM(grand_total),0),COALESCE(SUM(total_profit),0),COUNT(*) FROM sales s WHERE DATE(sale_date)=CURRENT_DATE AND NOT EXISTS(SELECT 1 FROM returns r WHERE r.ref_type='PENJUALAN' AND r.ref_id=s.id)").map_err(|e|e.to_string())?;
         let monthly:Option<(f64,u64)>=conn.query_first("SELECT COALESCE(SUM(grand_total),0),COUNT(*) FROM sales s WHERE sale_date>=DATE_FORMAT(CURRENT_DATE,'%Y-%m-01') AND sale_date<DATE_ADD(CURRENT_DATE,INTERVAL 1 DAY) AND NOT EXISTS(SELECT 1 FROM returns r WHERE r.ref_type='PENJUALAN' AND r.ref_id=s.id)").map_err(|e|e.to_string())?;
-        let asset:Option<f64>=conn.query_first("SELECT COALESCE(SUM(b.stock*b.buy_price),0) FROM product_batches b JOIN products p ON p.id=b.product_id WHERE p.is_active=1").map_err(|e|e.to_string())?;
+        let asset:Option<f64>=conn.query_first("SELECT COALESCE(SUM(b.stock*b.buy_price),0) FROM product_batches b JOIN products p ON p.id=b.product_id").map_err(|e|e.to_string())?;
         let stocks:Vec<(i32,i64)>=conn.query("SELECT p.min_stock,COALESCE(SUM(b.stock),0) FROM products p LEFT JOIN product_batches b ON b.product_id=p.id WHERE p.is_active=1 GROUP BY p.id").map_err(|e|e.to_string())?;
         let expired: Option<u64> = conn
             .query_first(

@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix="apotek-test-db-") as directory:
             raise RuntimeError("Temporary MariaDB did not start")
         env = os.environ.copy()
         env["APOTEK_TEST_SOCKET"] = str(data / "mysql.sock")
-        subprocess.run(["cargo", "test", "--offline", "database_transaction_workflow", "--", "--ignored"],
+        subprocess.run(["cargo", "test", "--offline", "database_", "--", "--ignored"],
                        cwd=ROOT, env=env, check=True)
     finally:
         server.terminate()

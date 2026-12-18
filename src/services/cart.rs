@@ -118,6 +118,51 @@ pub fn add_sale_line(
     Ok(())
 }
 
+pub fn set_sale_quantity(
+    items: &mut Vec<SaleItem>,
+    row: usize,
+    product: &Product,
+    qty: i32,
+    today: &str,
+) -> Result<(), String> {
+    let item = items.get(row).ok_or("Pilih barang di keranjang")?;
+    if item.qty <= 0 || item.discount < 0.0 || !item.discount.is_finite() {
+        return Err("Jumlah atau diskon barang tidak valid".into());
+    }
+    let gross = item.sell_price * item.qty as f64;
+    let discount = if gross > 0.0 {
+        item.discount / gross * 100.0
+    } else if item.discount == 0.0 {
+        0.0
+    } else {
+        return Err("Diskon barang tidak valid".into());
+    };
+    let line = PurchaseLine {
+        product_id: item.product_id,
+        code: item.product_code.clone(),
+        name: item.product_name.clone(),
+        unit: item.unit_name.clone(),
+        conversion: item.conversion_qty,
+        qty,
+        price: item.sell_price,
+        discount,
+        batch: "PENJUALAN".into(),
+        expiry: None,
+    };
+    // Validate with the other cart lines before changing the original row.
+    let mut remaining = items.clone();
+    remaining.remove(row);
+    add_sale_line(&mut remaining, product, &line, today)?;
+    let item = &mut items[row];
+    item.qty = qty;
+    item.qty_in_base = qty
+        .checked_mul(line.conversion)
+        .ok_or("Jumlah terlalu besar")?;
+    item.subtotal = line.total();
+    item.discount = (line.price * qty as f64 * 100.0).round() / 100.0 - item.subtotal;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +340,29 @@ mod tests {
         line.price = 1.0;
         assert!(add_sale_line(&mut Vec::new(), &product, &line, "2026-11-22").is_err());
         assert_eq!(product.earliest_expiry(), Some("2026-01-01"));
+        set_sale_quantity(&mut items, 0, &product, 1, "2026-11-22").unwrap();
+        assert_eq!(items.iter().map(|i| i.qty).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(items[0].subtotal, 200.0);
+        let before = serde_json::to_string(&items).unwrap();
+        for (row, qty, today) in [
+            (0, 3, "2026-11-22"),
+            (0, 0, "2026-11-22"),
+            (1, i32::MAX, "2026-11-22"),
+            (0, 1, "2027-01-01"),
+        ] {
+            assert!(set_sale_quantity(&mut items, row, &product, qty, today).is_err());
+            assert_eq!(serde_json::to_string(&items).unwrap(), before);
+        }
+        let mut discounted = vec![items[0].clone(), items[0].clone()];
+        discounted[0].qty = 2;
+        discounted[0].qty_in_base = 2;
+        discounted[0].discount = 40.0;
+        discounted[0].subtotal = 360.0;
+        set_sale_quantity(&mut discounted, 0, &product, 3, "2026-11-22").unwrap();
+        assert_eq!(discounted.len(), 2);
+        assert_eq!(discounted[0].unit_name, "Tablet");
+        assert_eq!(discounted[0].discount, 60.0);
+        assert_eq!(discounted[0].subtotal, 540.0);
+        assert_eq!(discounted[1].qty, 1);
     }
 }

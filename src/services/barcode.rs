@@ -3,6 +3,16 @@ use std::fmt::Write;
 pub const MAX_PRODUCTS: usize = 200;
 pub const MAX_LABELS: i32 = 1000;
 
+/// Keep registration, master import and label printing on the same code format.
+pub fn validate_code(code: &str) -> Result<(), String> {
+    if code.is_empty() || code.len() > 50 || !code.bytes().all(|b| (32..=126).contains(&b)) {
+        return Err(
+            "Barcode harus berisi 1–50 karakter huruf, angka, atau tanda baca biasa".into(),
+        );
+    }
+    Ok(())
+}
+
 // Code 128 bar/space widths, including the seven-part stop symbol.
 const PATTERNS: [&str; 107] = [
     "212222", "222122", "222221", "121223", "121322", "131222", "122213", "122312", "132212",
@@ -27,11 +37,7 @@ pub struct Barcode {
 
 impl Barcode {
     pub fn new(code: &str) -> Result<Self, String> {
-        if code.is_empty() || code.len() > 50 || !code.bytes().all(|b| (32..=126).contains(&b)) {
-            return Err(
-                "Barcode harus berisi 1–50 karakter huruf, angka, atau tanda baca biasa".into(),
-            );
-        }
+        validate_code(code)?;
         // Pack digit runs in set C; scanners still receive the exact original text.
         let bytes = code.as_bytes();
         let mut start = 104;

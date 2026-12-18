@@ -17,6 +17,7 @@ pub struct PembelianView {
     pub btn_baru: Button,
     pub btn_back: Button,
     pub btn_remove: Button,
+    pub btn_edit: Button,
     pub btn_pending: Button,
     pub btn_restore: Button,
     pub grid: Grid,
@@ -33,7 +34,7 @@ impl PembelianView {
             "Pembelian baru",
             "Catat faktur suplier dan obat yang masuk ke apotek.",
         );
-        let btn_tambah_item = button(968, 24, 204, "Tambah obat", false);
+        let btn_tambah_item = button(968, 24, 204, "Tambah obat [F1]", false);
         let input_faktur = input(28, 88, 176, "Nomor faktur", "");
         let input_tgl = input(
             220,
@@ -64,7 +65,7 @@ impl PembelianView {
             182,
             620,
             28,
-            "Batch dan tanggal kedaluwarsa dicatat pada setiap obat.",
+            "F8 ke keranjang · Enter/F4 edit · Del hapus · Batch/ED dicatat per obat.",
             12,
             false,
         );
@@ -81,9 +82,11 @@ impl PembelianView {
                 "Harga (Rp)",
                 "Diskon (%)",
                 "Subtotal (Rp)",
+                "Batch",
+                "ED",
             ],
         );
-        for (i, w) in [112, 246, 48, 76, 102, 94, 116].iter().enumerate() {
+        for (i, w) in [96, 156, 40, 56, 88, 72, 96, 100, 104].iter().enumerate() {
             grid.table.set_col_width(i as i32, *w);
         }
         panel(864, 88, 308, 436);
@@ -108,6 +111,7 @@ impl PembelianView {
         let btn_restore = button(400, 552, 164, "Buka pending [F7]", false);
         let btn_baru = button(580, 552, 144, "Bersihkan [F5]", false);
         let btn_remove = button(740, 552, 132, "Hapus item", false);
+        let btn_edit = button(888, 552, 124, "Edit [F4]", false);
         let btn_simpan = button(1028, 552, 144, "Simpan [F3]", true);
         let status = text(28, 592, 1144, 18, "", 12, false);
         win.end();
@@ -125,6 +129,7 @@ impl PembelianView {
             btn_baru,
             btn_back,
             btn_remove,
+            btn_edit,
             btn_pending,
             btn_restore,
             grid,

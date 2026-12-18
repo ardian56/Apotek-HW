@@ -131,6 +131,8 @@ pub fn money_input(x: i32, y: i32, w: i32, label: &str, value: &str) -> Input {
         .map(|(text, _, _)| text)
         .unwrap_or_else(|| value.into());
     let mut field = input(x, y, w, label, &value);
+    // Skip a grouping separator before FLTK processes Backspace/Delete.
+    field.super_handle_first(false);
     field.handle(|field, event| {
         if event == Event::KeyDown && field.position() == field.mark() {
             let position = field.position();
@@ -378,22 +380,23 @@ fn fullscreen_action(key: Key, active: bool) -> Option<bool> {
 }
 
 pub fn enable_fullscreen(window: &mut fltk::window::Window) {
-    window.handle(|window, event| {
-        if !window.visible_r() || !matches!(event, Event::KeyDown | Event::Shortcut) {
+    window.handle(handle_fullscreen);
+}
+
+pub(crate) fn handle_fullscreen(window: &mut fltk::window::Window, event: Event) -> bool {
+    if !window.visible_r() || !matches!(event, Event::KeyDown | Event::Shortcut) {
+        return false;
+    }
+    if let Some(modal) = fltk::app::modal() {
+        if modal.as_widget_ptr() != window.as_widget_ptr() {
             return false;
         }
-        if let Some(modal) = fltk::app::modal() {
-            if modal.as_widget_ptr() != window.as_widget_ptr() {
-                return false;
-            }
-        }
-        if let Some(active) = fullscreen_action(fltk::app::event_key(), window.fullscreen_active())
-        {
-            window.fullscreen(active);
-            return true;
-        }
-        false
-    });
+    }
+    if let Some(active) = fullscreen_action(fltk::app::event_key(), window.fullscreen_active()) {
+        window.fullscreen(active);
+        return true;
+    }
+    false
 }
 
 pub fn panel(x: i32, y: i32, w: i32, h: i32) -> Frame {
@@ -464,6 +467,46 @@ impl RowSelection {
         }
     }
 
+    fn key(&mut self, key: Key, shift: bool, control: bool, count: i32, page: i32) -> bool {
+        let cursor = self.cursor.unwrap_or(0).clamp(0, (count - 1).max(0));
+        let next = match key {
+            Key::Up => (cursor - 1).max(0),
+            Key::Down => {
+                if self.cursor.is_none() {
+                    0
+                } else {
+                    cursor + 1
+                }
+            }
+            Key::Home => 0,
+            Key::End => count - 1,
+            Key::PageUp => cursor - page,
+            Key::PageDown => cursor + page,
+            k if control && k == Key::from_char('a') => {
+                self.rows = (0..count).collect();
+                self.anchor = (count > 0).then_some(0);
+                self.cursor = (count > 0).then_some(cursor);
+                return true;
+            }
+            k if control && k == Key::from_char(' ') => {
+                if count > 0 {
+                    self.click(cursor, false, true);
+                }
+                return true;
+            }
+            _ => return false,
+        };
+        if count > 0 {
+            let next = next.clamp(0, count - 1);
+            if control && !shift {
+                self.cursor = Some(next);
+            } else {
+                self.click(next, shift, control);
+            }
+        }
+        true
+    }
+
     pub(crate) fn click(&mut self, row: i32, shift: bool, control: bool) {
         self.cursor = Some(row);
         if shift {
@@ -512,6 +555,44 @@ pub(crate) fn select_rows(
     event: Event,
     selection: &RefCell<RowSelection>,
 ) -> bool {
+    // Offer pane navigation to the shell before FLTK consumes table arrow keys.
+    if event == Event::KeyDown
+        && matches!(fltk::app::event_key(), Key::Left | Key::F10)
+        && super::app_shell::forward_navigation(table)
+    {
+        return true;
+    }
+    if event == Event::KeyDown && !fltk::app::event_state().contains(Shortcut::Alt) {
+        let modifiers = fltk::app::event_state();
+        let (top, _, bottom, _) = table.visible_cells();
+        let mut selected = selection.borrow_mut();
+        let (first, _, last, _) = table.get_selection();
+        selected.sync(first, last);
+        if selected.key(
+            fltk::app::event_key(),
+            modifiers.contains(Shortcut::Shift),
+            modifiers.contains(Shortcut::Ctrl),
+            table.rows(),
+            (bottom - top).max(1),
+        ) {
+            if let Some((first, last)) = selected.bounds() {
+                table.set_selection(first, 0, last, table.cols() - 1);
+            } else {
+                table.set_selection(-1, -1, -1, -1);
+            }
+            if let Some(cursor) = selected.cursor {
+                if cursor < top {
+                    table.set_row_position(cursor);
+                } else if cursor >= bottom {
+                    table.set_row_position((cursor - (bottom - top).max(1) + 1).max(0));
+                }
+            }
+            drop(selected);
+            table.redraw();
+            table.do_callback();
+            return true;
+        }
+    }
     let mouse_down = selection.borrow().dragging;
     if event == Event::Released && mouse_down {
         selection.borrow_mut().dragging = false;
@@ -567,6 +648,8 @@ pub(crate) fn select_rows(
 impl Grid {
     pub fn new(x: i32, y: i32, w: i32, h: i32, headers: &[&str]) -> Self {
         let mut table = Table::new(x, y, w, h, None);
+        // The shared selection handler owns row movement; native handling would move twice.
+        table.super_handle_first(false);
         // Fl_Table menggambar bingkai juga saat redraw seleksi; bingkai tidak boleh mengisi latar.
         table.set_frame(FrameType::BorderFrame);
         table.set_color(Color::White);
@@ -574,6 +657,7 @@ impl Grid {
         table.set_col_header_height(36);
         table.set_row_height_all(34);
         table.set_col_resize(true);
+        table.set_tab_cell_nav(false);
         table.end();
         let selection = Rc::new(RefCell::new(RowSelection::default()));
         let select = selection.clone();
@@ -609,6 +693,13 @@ impl Grid {
             draw::draw_box(FrameType::FlatBox, x, y, w, h, bg);
             draw::set_draw_color(T::BORDER);
             draw::draw_line(x, y + h - 1, x + w, y + h - 1);
+            if ctx == TableContext::Cell
+                && t.has_focus()
+                && selected_rows.borrow().cursor == Some(row)
+            {
+                draw::set_draw_color(T::PRIMARY);
+                draw::draw_rect(x, y + 1, w, h - 2);
+            }
             draw::set_draw_color(if ctx == TableContext::ColHeader {
                 T::TEXT_MUTED
             } else {
@@ -703,6 +794,19 @@ impl Grid {
             .first()
             .and_then(|row| self.rows.borrow().get(*row).cloned())
     }
+    pub fn focused_row(&self) -> Option<usize> {
+        let (first, _, last, _) = self.table.get_selection();
+        let mut selection = self.selection.borrow_mut();
+        selection.sync(first, last);
+        selection
+            .cursor
+            .filter(|row| *row >= 0 && (*row as usize) < self.rows.borrow().len())
+            .map(|row| row as usize)
+    }
+    pub fn focused(&self) -> Option<Vec<String>> {
+        self.focused_row()
+            .and_then(|row| self.rows.borrow().get(row).cloned())
+    }
     pub fn selected_rows(&self) -> Vec<usize> {
         let (first, _, last, _) = self.table.get_selection();
         self.selection
@@ -790,6 +894,37 @@ mod tests {
         selection.drag(3, true);
         assert!(selection.indices(-1, -1, 5).is_empty());
         assert_eq!(RowSelection::default().indices(1, 3, 3), [1, 2]);
+    }
+
+    #[test]
+    fn keyboard_selection_keeps_cursor_separate_from_selected_rows() {
+        let mut selection = RowSelection::default();
+        assert!(selection.key(Key::Down, false, false, 8, 3));
+        assert_eq!(selection.indices(0, 0, 8), [0]);
+        selection.key(Key::Down, false, true, 8, 3);
+        selection.key(Key::Down, false, true, 8, 3);
+        assert_eq!(selection.cursor, Some(2));
+        assert_eq!(selection.indices(0, 0, 8), [0]);
+        selection.key(Key::from_char(' '), false, true, 8, 3);
+        assert_eq!(selection.indices(0, 2, 8), [0, 2]);
+        selection.key(Key::Down, true, false, 8, 3);
+        assert_eq!(selection.indices(2, 3, 8), [2, 3]);
+        selection.key(Key::PageDown, false, false, 8, 3);
+        assert_eq!(selection.indices(6, 6, 8), [6]);
+        selection.key(Key::from_char(' '), false, true, 8, 3);
+        assert!(selection.indices(-1, -1, 8).is_empty());
+        selection.sync(-1, -1);
+        assert_eq!(selection.cursor, Some(6));
+        selection.key(Key::from_char(' '), false, true, 8, 3);
+        assert_eq!(selection.indices(6, 6, 8), [6]);
+        selection.key(Key::from_char('a'), false, true, 8, 3);
+        assert_eq!(selection.indices(0, 7, 8), (0..8).collect::<Vec<_>>());
+        selection.key(Key::Home, false, false, 8, 3);
+        selection.key(Key::End, true, false, 8, 3);
+        assert_eq!(selection.indices(0, 7, 8).len(), 8);
+        assert!(!selection.key(Key::Tab, false, false, 8, 3));
+        assert!(!selection.key(Key::F1, false, false, 8, 3));
+        assert!(RowSelection::default().key(Key::Down, false, false, 0, 3));
     }
 
     #[test]

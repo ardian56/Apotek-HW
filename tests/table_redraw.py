@@ -11,6 +11,10 @@ DISPLAY = os.environ.get("DISPLAY")
 if not DISPLAY:
     raise SystemExit("Run under X11: xvfb-run -a -s '-screen 0 1366x768x24' python3 tests/table_redraw.py")
 
+# GTK printer dialogs must use the same X11 display as the demo, even on Wayland hosts.
+os.environ.pop("WAYLAND_DISPLAY", None)
+os.environ["GDK_BACKEND"] = "x11"
+
 x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
 xtest = ctypes.CDLL(ctypes.util.find_library("Xtst"))
 x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
@@ -18,6 +22,11 @@ x11.XOpenDisplay.restype = ctypes.c_void_p
 x11.XFlush.argtypes = [ctypes.c_void_p]
 xtest.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
 xtest.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+xtest.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+x11.XStringToKeysym.restype = ctypes.c_ulong
+x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XKeysymToKeycode.restype = ctypes.c_ubyte
 display = x11.XOpenDisplay(DISPLAY.encode())
 if not display:
     raise SystemExit("Cannot open virtual display")
@@ -35,6 +44,15 @@ def click(x, y, button=1):
 
 def capture():
     return subprocess.check_output(["import", "-window", "root", "png:-"])
+
+
+def key(name):
+    code = x11.XKeysymToKeycode(display, x11.XStringToKeysym(name.encode()))
+    assert code, f"Unknown X11 key: {name}"
+    for pressed in (1, 0):
+        xtest.XTestFakeKeyEvent(display, code, pressed, 0)
+    x11.XFlush(display)
+    time.sleep(0.15)
 
 
 def pixels(image, region):
@@ -55,7 +73,7 @@ SHELL_WIDTH = min(1320, x11.XDisplayWidth(display, screen) - 32)
 SHELL_HEIGHT = min(740, x11.XDisplayHeight(display, screen) - 28)
 PAGE_WIDTH, PAGE_HEIGHT = SHELL_WIDTH - 188, SHELL_HEIGHT - 56
 PAGE_LEFT, PAGE_TOP = 1 + 188, 20 + 56
-NAV_GROUPS = [("Ringkasan", []), ("Transaksi", ["Penjualan", "Pembelian", "Hutang", "Piutang", "Pembayaran", "Retur"]),
+NAV_GROUPS = [("Ringkasan", []), ("Transaksi", ["Penjualan", "Pembelian", "Hutang", "Piutang", "Riwayat pembayaran", "Riwayat retur", "Rekap kas"]),
               ("Master data", ["Obat", "Suplier", "Pelanggan", "Sales", "Operator", "Stok opname", "Kartu stok"]),
               ("Laporan", []), ("Pengaturan", [])]
 expanded = None
@@ -92,6 +110,7 @@ def nav_rows():
 
 def navigate(name):
     global expanded
+    name = {"Pembayaran": "Riwayat pembayaran", "Retur": "Riwayat retur"}.get(name, name)
     for i, (header, children) in enumerate(NAV_GROUPS):
         if name == header and not children:
             click(90, nav_rows()[header])
@@ -113,21 +132,27 @@ def main():
         time.sleep(0.7)
         navigate("Stok opname")
         before = capture()
+        Path('/tmp/apotek-table-before.png').write_bytes(before)
         # Exclude the antialiased outer border; only table content must stay identical.
-        gx, gy = page_position(28, 166)
+        table_y = 174
+        gx, gy = page_position(28, table_y)
         gw = 1144 * PAGE_WIDTH // 1200
-        sx, _ = page_position(850, 166)
-        regions = (f"1000x24+{gx+12}+{gy+6}", f"240x25+{sx}+{gy+40}", f"10x6+{gx+gw-16}+{gy+4}")
+        sx, _ = page_position(850, table_y)
+        # Row five stays unselected while rows zero through three are exercised.
+        unselected_y = gy + 36 + 5 * 32 + 4
+        regions = (f"1000x24+{gx+12}+{gy+6}", f"240x25+{sx}+{unselected_y}", f"10x6+{gx+gw-16}+{gy+4}")
         expected = [pixels(before, region) for region in regions]
         assert len(set(expected[0])) > 1, "Table header must be visible before selection"
         assert len(set(expected[1])) > 1, "Unit and stock values must be visible before selection"
-        for x, row in ((350, 0), (85, 1), (1040, 2), (350, 0)):
-            row_click(row, x=x)
+        # The page preselects its first row for keyboard access.
+        for x, row in ((350, 1), (85, 2), (1040, 3), (350, 0)):
+            row_click(row, x=x, table_y=table_y)
             after = capture()
+            Path('/tmp/apotek-table-after.png').write_bytes(after)
             for region, original in zip(regions, expected):
                 assert pixels(after, region) == original, f"Header or unselected columns erased after selecting ({x}, row {row})"
-            if (x, row) == (350, 0):
-                selected = f"460x24+{page_position(205,166)[0]}+{gy+40}"
+            if (x, row) == (350, 1):
+                selected = f"460x24+{page_position(205,table_y)[0]}+{gy+40+row*32}"
                 assert pixels(after, selected) != pixels(before, selected), "Selection must change the medicine cell"
             assert app.poll() is None, "App crashed during table selection"
         for _ in range(3):

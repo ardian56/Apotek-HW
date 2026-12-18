@@ -225,7 +225,7 @@ pub fn show(products: Vec<Product>, pool: Option<Pool>) -> Result<(), String> {
     dpi.add_choice("203 dpi|300 dpi");
     dpi.set_value(0);
     let mut apply = button(704, 298, 252, "Ubah jumlah pilihan", false);
-    apply.set_tooltip("Mengubah jumlah label hanya pada pilihan. Shift memilih rentang; Ctrl memilih baris terpisah.");
+    apply.set_tooltip("Mengubah jumlah label hanya pada pilihan. Shift memilih rentang; Ctrl+klik / Ctrl+Space memilih baris terpisah.");
     let mut remove = button(704, 346, 252, "Hapus dari daftar", false);
     remove.set_tooltip("Menghapus pilihan dari daftar label. Data obat tetap tersimpan.");
     let mut reset = button(24, 444, 164, "Kosongkan daftar", false);
@@ -236,7 +236,7 @@ pub fn show(products: Vec<Product>, pool: Option<Pool>) -> Result<(), String> {
         490,
         932,
         20,
-        "Pilih beberapa baris dengan Shift. Nama, harga, dan kode tercetak pada label.",
+        "Panah memilih · Shift rentang · Ctrl+Space baris terpisah. Nama, harga, dan kode tercetak.",
         12,
         false,
     );
@@ -284,7 +284,7 @@ pub fn show(products: Vec<Product>, pool: Option<Pool>) -> Result<(), String> {
                 g.select_first();
             }
             status.set_label(&format!(
-                "{} obat · {} label · Shift: rentang · Ctrl: baris terpisah.",
+                "{} obat · {} label · Shift: rentang · Ctrl+Space: baris terpisah.",
                 q.len(),
                 q.iter().map(|(_, n)| *n).sum::<i32>()
             ));

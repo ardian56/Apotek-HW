@@ -9,14 +9,17 @@ use crate::{
 };
 use fltk::{
     browser::HoldBrowser,
-    enums::{CallbackTrigger, Color, Event, FrameType, Key},
+    enums::{CallbackTrigger, Color, Event, FrameType, Key, Shortcut},
     input::Input,
     menu::Choice,
     prelude::*,
     window::Window,
 };
 use mysql::Pool;
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 fn transaction_unit(product: &Product, purchase: bool) -> Option<&ProductUnit> {
     let name = if purchase && !product.purchase_unit.trim().is_empty() {
@@ -116,6 +119,8 @@ fn item_dialog(
         let mut u = unit.clone();
         let mut price = price.clone();
         let mut details = details.clone();
+        let pool = pool.clone();
+        let mut status = status.clone();
         move || {
             u.set_label("");
             price.set_value("0");
@@ -133,11 +138,18 @@ fn item_dialog(
                 }
                 if let Some(unit) = transaction_unit(product, purchase) {
                     u.set_label(&unit.unit_name);
-                    price.set_value(&number(if purchase {
-                        product.buy_price * unit.conversion_qty as f64
+                    if purchase {
+                        let result = pool
+                            .as_ref()
+                            .map(|pool| db::get_purchase_price(pool, product.id, &unit.unit_name))
+                            .transpose();
+                        match result {
+                            Ok(previous) => price.set_value(&number(previous.flatten().unwrap_or(product.buy_price * unit.conversion_qty as f64))),
+                            Err(e) => status.set_label(&format!("Harga beli terakhir gagal dimuat: {e}. Isi harga faktur secara manual.")),
+                        }
                     } else {
-                        unit.sell_price
-                    }));
+                        price.set_value(&number(unit.sell_price));
+                    }
                 }
             }
         }
@@ -167,12 +179,12 @@ fn item_dialog(
                 if !ps.borrow().is_empty() {
                     p.select(1);
                 }
-                select();
                 st.set_label(if ps.borrow().is_empty() {
                     "Obat tidak ditemukan. Ubah pencarian."
                 } else {
                     "Maksimum 200 obat. Enter pada jumlah menambah. Satuan mengikuti master."
                 });
+                select();
             }
             Err(e) => {
                 p.clear();
@@ -856,6 +868,53 @@ pub fn bind_cashier(view: &mut KasirView, pool: Option<Pool>, user: User) {
             r();
         }
     });
+    let data = items.clone();
+    let mut grid = view.grid.clone();
+    let p = pool.clone();
+    let mut r = refresh.clone();
+    let mut st = view.status.clone();
+    view.btn_edit_quantity.set_callback(move |_| {
+        let result = (|| -> Result<(), String> {
+            let row = grid.focused_row().ok_or("Pilih barang di keranjang")?;
+            let item = data
+                .borrow()
+                .get(row)
+                .cloned()
+                .ok_or("Pilih barang di keranjang")?;
+            let Some(value) = fltk::dialog::input_default(
+                &format!("Jumlah {} ({})", item.product_name, item.unit_name),
+                &item.qty.to_string(),
+            ) else {
+                return Ok(());
+            };
+            let qty = operations::quantity(&value)?;
+            let product = if let Some(p) = &p {
+                db::get_product_by_id(p, item.product_id).map_err(|e| e.to_string())?
+            } else {
+                db::demo::products()
+                    .into_iter()
+                    .find(|p| p.id == item.product_id)
+            }
+            .ok_or("Obat tidak aktif atau tidak ditemukan")?;
+            crate::services::cart::set_sale_quantity(
+                &mut data.borrow_mut(),
+                row,
+                &product,
+                qty,
+                &chrono::Local::now().date_naive().to_string(),
+            )?;
+            r();
+            st.set_label(&format!(
+                "Jumlah {} menjadi {} {}",
+                item.product_name, qty, item.unit_name
+            ));
+            Ok(())
+        })();
+        if let Err(e) = result {
+            st.set_label(&e);
+        }
+        let _ = grid.table.take_focus();
+    });
     let clear = {
         let invoice = invoice.clone();
         let data = items.clone();
@@ -1197,6 +1256,8 @@ pub fn bind_cashier(view: &mut KasirView, pool: Option<Pool>, user: User) {
         view.btn_pending.clone(),
         view.btn_buka_pending.clone(),
     ];
+    let mut edit_quantity = view.btn_edit_quantity.clone();
+    let mut cart_focus = view.grid.clone();
     view.win.handle(move |window, event| {
         if event == Event::Show {
             let mut scanner = barcode.clone();
@@ -1225,6 +1286,17 @@ pub fn bind_cashier(view: &mut KasirView, pool: Option<Pool>, user: User) {
                 open_picker(&barcode.value());
                 return true;
             }
+            if key == Key::F4 && !fltk::app::event_state().contains(Shortcut::Alt) {
+                edit_quantity.do_callback();
+                return true;
+            }
+            if key == Key::F8 {
+                if cart_focus.focused_row().is_none() {
+                    cart_focus.select_first();
+                }
+                let _ = cart_focus.table.take_focus();
+                return true;
+            }
             if key == Key::F2 {
                 focus_input(&mut paid);
                 return true;
@@ -1235,6 +1307,12 @@ pub fn bind_cashier(view: &mut KasirView, pool: Option<Pool>, user: User) {
                 return true;
             }
             if event == Event::KeyDown && (key == Key::Enter || key == Key::KPEnter) {
+                if focus == Some(table.as_widget_ptr())
+                    || focus == Some(edit_quantity.as_widget_ptr())
+                {
+                    edit_quantity.do_callback();
+                    return true;
+                }
                 if focus == Some(paid.as_widget_ptr()) {
                     if buttons[0].active() {
                         buttons[0].do_callback();
@@ -1280,37 +1358,175 @@ pub fn bind_cashier(view: &mut KasirView, pool: Option<Pool>, user: User) {
     }
 }
 
+fn edit_purchase_line(
+    pool: Option<&Pool>,
+    original: &PurchaseLine,
+) -> Result<Option<PurchaseLine>, String> {
+    let product = if let Some(pool) = pool {
+        db::get_product_by_id(pool, original.product_id).map_err(|e| e.to_string())?
+    } else {
+        db::demo::products()
+            .into_iter()
+            .find(|p| p.id == original.product_id)
+    }
+    .ok_or("Obat tidak aktif atau tidak ditemukan. Hapus item dan tambahkan ulang.")?;
+    let unit = transaction_unit(&product, true)
+        .ok_or("Satuan beli master tidak valid. Perbaiki Master data obat.")?;
+    if !unit.unit_name.eq_ignore_ascii_case(&original.unit)
+        || unit.conversion_qty != original.conversion
+    {
+        return Err(
+            "Satuan / konversi master berubah. Hapus item lalu tambahkan kembali dari master."
+                .into(),
+        );
+    }
+    let mut win = Window::default()
+        .with_size(660, 410)
+        .with_label("Edit barang pembelian");
+    win.set_color(T::BG_APP);
+    text(
+        24,
+        18,
+        612,
+        30,
+        &format!("{} · {}", product.code, product.name),
+        18,
+        true,
+    );
+    text(
+        24,
+        54,
+        612,
+        28,
+        &format!(
+            "Satuan {} · isi {} {}. Obat dan satuan mengikuti master.",
+            unit.unit_name, unit.conversion_qty, product.base_unit
+        ),
+        13,
+        false,
+    );
+    let mut qty = input(24, 98, 100, "Jumlah", &original.qty.to_string());
+    let price = money_input(
+        144,
+        98,
+        220,
+        "Harga faktur per satuan (Rp)",
+        &number(original.price),
+    );
+    let discount = input(
+        384,
+        98,
+        252,
+        "Diskon barang (%)",
+        &original.discount.to_string(),
+    );
+    let batch = input(24, 178, 288, "Nomor batch", &original.batch);
+    let expiry = input(
+        332,
+        178,
+        304,
+        "ED (YYYY-MM-DD; boleh kosong)",
+        original.expiry.as_deref().unwrap_or(""),
+    );
+    let mut status = text(24, 260, 612, 42, "", 12, false);
+    let mut cancel = button(24, 352, 160, "Batal [Esc]", false);
+    let mut save = button(428, 352, 208, "Simpan item [F3]", true);
+    let result = Rc::new(RefCell::new(None::<PurchaseLine>));
+    let saved = result.clone();
+    let value = qty.clone();
+    let price_value = price.clone();
+    let disc_value = discount.clone();
+    let batch_value = batch.clone();
+    let expiry_value = expiry.clone();
+    let mut window = win.clone();
+    let mut template = original.clone();
+    template.code = product.code;
+    template.name = product.name;
+    save.set_callback(move |_| {
+        if saved.borrow().is_some() {
+            return;
+        }
+        let update = (|| -> Result<PurchaseLine, String> {
+            let mut line = template.clone();
+            line.qty = operations::quantity(&value.value())?;
+            line.price = money_value(&price_value.value())?;
+            line.discount = operations::money(&disc_value.value())?;
+            line.batch = batch_value.value().trim().into();
+            line.expiry = if expiry_value.value().trim().is_empty() {
+                None
+            } else {
+                Some(operations::date(&expiry_value.value())?)
+            };
+            line.validate()?;
+            Ok(line)
+        })();
+        match update {
+            Ok(line) => {
+                *saved.borrow_mut() = Some(line);
+                window.hide();
+            }
+            Err(e) => status.set_label(&e),
+        }
+    });
+    let mut window = win.clone();
+    cancel.set_callback(move |_| window.hide());
+    let fields = [qty.clone(), price, discount, batch, expiry];
+    win.handle(move |window, event| {
+        if event != Event::KeyDown {
+            return false;
+        }
+        match fltk::app::event_key() {
+            Key::Escape => {
+                window.hide();
+                true
+            }
+            Key::F3 => {
+                save.do_callback();
+                true
+            }
+            Key::Enter | Key::KPEnter
+                if save.has_focus() || fields.iter().any(WidgetExt::has_focus) =>
+            {
+                save.do_callback();
+                true
+            }
+            Key::Enter | Key::KPEnter if cancel.has_focus() => {
+                cancel.do_callback();
+                true
+            }
+            _ => false,
+        }
+    });
+    win.end();
+    win.make_modal(true);
+    win.set_callback(|w| w.hide());
+    win.show();
+    focus_input(&mut qty);
+    while win.shown() {
+        fltk::app::wait();
+    }
+    fltk::app::delete_widget(win);
+    let line = result.borrow_mut().take();
+    Ok(line)
+}
+
 pub fn bind_purchase(view: &mut PembelianView, pool: Option<Pool>, user: User) {
     let lines = Rc::new(RefCell::new(Vec::<PurchaseLine>::new()));
+    let suppliers = Rc::new(RefCell::new(Vec::<(i32, String, String, String)>::new()));
+    let suppliers_loaded = Rc::new(Cell::new(false));
+    let pending_source = Rc::new(Cell::new(None::<i32>));
+    let operator = user.id;
+    let permitted = user.can_access_reports();
     view.grid.set(vec![]);
     view.input_faktur.set_value("");
     view.input_tempo
-        .set_value(&(chrono::Local::now().date_naive() + chrono::Duration::days(30)).to_string());
-    view.input_tempo.set_tooltip("Jatuh tempo: YYYY-MM-DD");
+        .set_tooltip("Jatuh tempo kredit: YYYY-MM-DD");
     view.choice_suplier.clear();
     view.choice_suplier.add_choice("Pilih suplier");
     view.choice_suplier.set_value(0);
-    let suppliers = if let Some(p) = &pool {
-        db::get_suppliers(p).unwrap_or_default()
-    } else {
-        db::demo::master_rows("suppliers")
-            .into_iter()
-            .map(|r| {
-                (
-                    r[0].parse().unwrap(),
-                    r[1].clone(),
-                    r[2].clone(),
-                    r[3].clone(),
-                )
-            })
-            .collect()
-    };
-    for (_, name, _, _) in &suppliers {
-        view.choice_suplier
-            .add_choice(&name.replace('|', " ").replace('/', " "));
-    }
     let status = view.status.clone();
     let mut remove = view.btn_remove.clone();
+    let mut edit = view.btn_edit.clone();
     let mut pending = view.btn_pending.clone();
     let mut restore = view.btn_restore.clone();
     let refresh = {
@@ -1322,7 +1538,12 @@ pub fn bind_purchase(view: &mut PembelianView, pool: Option<Pool>, user: User) {
         let mut total = view.lbl_grand_total.clone();
         let mut save_button = view.btn_simpan.clone();
         let mut pending_button = pending.clone();
+        let mut status = status.clone();
+        let mut due = view.input_tempo.clone();
+        let payment = view.choice_bayar.clone();
+        let suppliers_loaded = suppliers_loaded.clone();
         let connected = pool.is_some();
+        let calculation_error = Rc::new(Cell::new(false));
         move || {
             grid.set(
                 data.borrow()
@@ -1336,21 +1557,48 @@ pub fn bind_purchase(view: &mut PembelianView, pool: Option<Pool>, user: User) {
                             line.price.to_string(),
                             line.discount.to_string(),
                             line.total().to_string(),
+                            line.batch.clone(),
+                            line.expiry.clone().unwrap_or_else(|| "—".into()),
                         ]
                     })
                     .collect(),
             );
-            let sum = data
-                .borrow()
-                .iter()
-                .map(PurchaseLine::total)
-                .sum::<f64>()
-                .max(0.0);
+            let sum = data.borrow().iter().map(PurchaseLine::total).sum::<f64>();
             sub.set_label(&rupiah(sum));
-            let result = (sum - money_value(&disc.value()).unwrap_or(0.0))
-                * (1.0 + operations::money(&tax.value()).unwrap_or(0.0) / 100.0);
-            total.set_label(&rupiah(result));
-            if connected && !data.borrow().is_empty() {
+            let calculated = (|| -> Result<f64, String> {
+                let discount = money_value(&disc.value())?;
+                let tax = operations::money(&tax.value())?;
+                if discount > sum || tax > 100.0 {
+                    return Err(
+                        "Potongan faktur tidak boleh melebihi subtotal; pajak harus 0–100%.".into(),
+                    );
+                }
+                operations::money(&((sum - discount) * (1.0 + tax / 100.0)).to_string())
+            })();
+            match &calculated {
+                Ok(value) => {
+                    total.set_label(&rupiah(*value));
+                    if calculation_error.replace(false) {
+                        status.set_label("");
+                    }
+                }
+                Err(e) => {
+                    calculation_error.set(true);
+                    total.set_label("—");
+                    status.set_label(e);
+                }
+            }
+            if payment.value() == 1 {
+                due.activate();
+            } else {
+                due.deactivate();
+            }
+            if connected
+                && permitted
+                && suppliers_loaded.get()
+                && !data.borrow().is_empty()
+                && calculated.is_ok()
+            {
                 save_button.activate();
                 pending_button.activate();
             } else {
@@ -1359,37 +1607,122 @@ pub fn bind_purchase(view: &mut PembelianView, pool: Option<Pool>, user: User) {
             }
         }
     };
-    let mut r = refresh.clone();
-    r();
-    let mut r = refresh.clone();
-    view.input_discount.set_trigger(CallbackTrigger::Changed);
-    view.input_discount.set_callback(move |_| r());
-    let mut r = refresh.clone();
-    view.input_tax.set_trigger(CallbackTrigger::Changed);
-    view.input_tax.set_callback(move |_| r());
+    let reload_suppliers = {
+        let pool = pool.clone();
+        let rows = suppliers.clone();
+        let loaded = suppliers_loaded.clone();
+        let mut choice = view.choice_suplier.clone();
+        let mut status = status.clone();
+        let mut refresh = refresh.clone();
+        move |include_id: Option<i32>| -> Result<(), String> {
+            let selected = include_id.or_else(|| {
+                rows.borrow()
+                    .get((choice.value() - 1) as usize)
+                    .map(|row| row.0)
+            });
+            let result = if let Some(pool) = &pool {
+                db::supplier_choices(pool, selected).map_err(|e| e.to_string())
+            } else {
+                Ok(db::demo::master_rows("suppliers")
+                    .into_iter()
+                    .map(|row| {
+                        (
+                            row[0].parse().unwrap_or(0),
+                            row[1].clone(),
+                            row[2].clone(),
+                            row[3].clone(),
+                        )
+                    })
+                    .collect())
+            };
+            match result {
+                Ok(values) => {
+                    choice.clear();
+                    choice.add_choice("Pilih suplier");
+                    for (_, name, _, _) in &values {
+                        choice.add_choice(&name.replace('|', " ").replace('/', " "));
+                    }
+                    choice.set_value(
+                        selected
+                            .and_then(|id| values.iter().position(|row| row.0 == id))
+                            .map(|index| index as i32 + 1)
+                            .unwrap_or(0),
+                    );
+                    *rows.borrow_mut() = values;
+                    loaded.set(true);
+                    refresh();
+                    Ok(())
+                }
+                Err(e) => {
+                    loaded.set(false);
+                    refresh();
+                    status.set_label(&format!(
+                        "Suplier gagal dimuat: {e}. Buka ulang halaman atau F5 untuk mencoba lagi."
+                    ));
+                    Err(e)
+                }
+            }
+        }
+    };
+    let mut reload = reload_suppliers.clone();
+    let _ = reload(None);
+    for mut field in [view.input_discount.clone(), view.input_tax.clone()] {
+        let mut refresh = refresh.clone();
+        field.set_trigger(CallbackTrigger::Changed);
+        field.set_callback(move |_| refresh());
+    }
+    let mut refresh_payment = refresh.clone();
+    view.choice_bayar.set_callback(move |_| refresh_payment());
     let p = pool.clone();
     let data = lines.clone();
-    let r = refresh.clone();
+    let refresh_add = refresh.clone();
+    let cart = view.grid.clone();
     view.btn_tambah_item.set_callback(move |_| {
         let data = data.clone();
-        let mut r = r.clone();
+        let mut refresh = refresh_add.clone();
+        let mut cart = cart.clone();
         item_dialog(p.clone(), true, "", None, move |_, line| {
             data.borrow_mut().push(line);
-            r();
+            refresh();
+            cart.select_first();
             Ok(())
         });
     });
     let data = lines.clone();
-    let t = view.grid.table.clone();
-    let mut r = refresh.clone();
+    let cart = view.grid.clone();
+    let mut refresh_remove = refresh.clone();
     remove.set_callback(move |_| {
-        let (row, _, _, _) = t.get_selection();
-        if row >= 0 && (row as usize) < data.borrow().len() {
-            data.borrow_mut().remove(row as usize);
-            r();
+        if let Some(row) = cart.focused_row() {
+            if row < data.borrow().len() {
+                data.borrow_mut().remove(row);
+                refresh_remove();
+            }
         }
     });
-    let supplier_ids = suppliers.iter().map(|r| r.0).collect::<Vec<_>>();
+    let p = pool.clone();
+    let data = lines.clone();
+    let cart = view.grid.clone();
+    let mut refresh_edit = refresh.clone();
+    let mut status_edit = status.clone();
+    edit.set_callback(move |_| {
+        let Some(row) = cart.focused_row() else {
+            status_edit.set_label("Pilih item pembelian pada keranjang.");
+            return;
+        };
+        let Some(original) = data.borrow().get(row).cloned() else {
+            return;
+        };
+        match edit_purchase_line(p.as_ref(), &original) {
+            Ok(Some(line)) => {
+                data.borrow_mut()[row] = line;
+                refresh_edit();
+            }
+            Ok(None) => {}
+            Err(e) => status_edit.set_label(&e),
+        }
+        let mut table = cart.table.clone();
+        let _ = table.take_focus();
+    });
     let build = {
         let disc = view.input_discount.clone();
         let tax = view.input_tax.clone();
@@ -1398,18 +1731,26 @@ pub fn bind_purchase(view: &mut PembelianView, pool: Option<Pool>, user: User) {
         let supplier = view.choice_suplier.clone();
         let payment = view.choice_bayar.clone();
         let due = view.input_tempo.clone();
-        let dt = view.input_tgl.clone();
+        let date = view.input_tgl.clone();
+        let suppliers = suppliers.clone();
+        let loaded = suppliers_loaded.clone();
+        let source = pending_source.clone();
         move || -> Result<Purchase, String> {
+            if !loaded.get() {
+                return Err("Muat ulang daftar suplier sebelum menyimpan.".into());
+            }
             let supplier = suppliers
-                .get(supplier.value().checked_sub(1).unwrap_or(-1) as usize)
+                .borrow()
+                .get((supplier.value() - 1) as usize)
                 .ok_or("Pilih suplier")?
                 .0;
             let credit = payment.value() == 1;
             Ok(Purchase {
-                invoice: invoice.value().trim().to_string(),
-                purchase_date: operations::date(&dt.value())?,
+                pending_id: source.get(),
+                invoice: invoice.value().trim().into(),
+                purchase_date: operations::date(&date.value())?,
                 supplier,
-                operator: user.id,
+                operator,
                 credit,
                 due: if credit {
                     Some(operations::date(&due.value())?)
@@ -1426,124 +1767,136 @@ pub fn bind_purchase(view: &mut PembelianView, pool: Option<Pool>, user: User) {
         let mut disc = view.input_discount.clone();
         let mut tax = view.input_tax.clone();
         let data = lines.clone();
+        let source = pending_source.clone();
         let mut invoice = view.input_faktur.clone();
-        let mut r = refresh.clone();
+        let mut date = view.input_tgl.clone();
+        let mut due = view.input_tempo.clone();
+        let mut payment = view.choice_bayar.clone();
+        let mut supplier = view.choice_suplier.clone();
+        let mut refresh = refresh.clone();
+        let mut reload = reload_suppliers.clone();
+        let mut status = status.clone();
         move || {
             data.borrow_mut().clear();
+            source.set(None);
             invoice.set_value("");
             disc.set_value("0");
             tax.set_value("0");
-            r();
+            let today = chrono::Local::now().date_naive();
+            date.set_value(&today.to_string());
+            due.set_value(&(today + chrono::Duration::days(30)).to_string());
+            payment.set_value(0);
+            supplier.set_value(0);
+            refresh();
+            status.set_label("");
+            reload(None)
         }
     };
     let data = lines.clone();
-    let mut c = clear.clone();
+    let invoice = view.input_faktur.clone();
+    let source = pending_source.clone();
+    let mut clear_button = clear.clone();
+    let mut status_clear = status.clone();
     view.btn_baru.set_callback(move |_| {
-        if data.borrow().is_empty()
+        if (data.borrow().is_empty() && invoice.value().trim().is_empty() && source.get().is_none())
             || fltk::dialog::choice2_default(
-                "Bersihkan pembelian yang belum disimpan?",
-                "Batal",
-                "Bersihkan",
-                "",
+                "Bersihkan pembelian yang belum disimpan? Pending yang sudah tersimpan tetap tersedia.",
+                "Batal", "Bersihkan", "",
             ) == Some(1)
         {
-            c();
+            if let Err(e) = clear_button() { status_clear.set_label(&format!("Draf dibersihkan; suplier gagal dimuat: {e}")); }
         }
     });
     let p = pool.clone();
-    let b = build.clone();
-    let mut c = clear.clone();
-    let mut st = status.clone();
+    let make = build.clone();
+    let mut clear_saved = clear.clone();
+    let mut status_save = status.clone();
     view.btn_simpan.set_callback(move |_| {
         let Some(p) = &p else {
             return;
         };
-        match b()
+        match make()
             .and_then(|purchase| operations::save_purchase(p, &purchase).map(|_| purchase.invoice))
         {
             Ok(invoice) => {
-                c();
-                st.set_label(&format!("Faktur {invoice} tersimpan"));
+                status_save.set_label(&match clear_saved() {
+                    Ok(()) => format!("Faktur {invoice} tersimpan"),
+                    Err(e) => format!("Faktur {invoice} tersimpan; suplier gagal dimuat: {e}"),
+                });
             }
-            Err(e) => st.set_label(&format!("Simpan gagal: {e}")),
+            Err(e) => status_save.set_label(&format!("Simpan gagal: {e}")),
         }
     });
     let p = pool.clone();
-    let mut after_pending = clear.clone();
-    let mut st = status.clone();
+    let mut clear_pending = clear.clone();
+    let mut status_pending = status.clone();
     pending.set_callback(move |_| {
         let Some(p) = &p else {
             return;
         };
-        let result = build().and_then(|purchase| {
-            let payload = serde_json::to_string(&purchase).map_err(|e| e.to_string())?;
-            operations::save_pending(p, user.id, true, &payload)?;
-            Ok(purchase.invoice)
-        });
-        match result {
+        match build().and_then(|purchase| {
+            operations::save_pending_purchase(p, &purchase).map(|_| purchase.invoice)
+        }) {
             Ok(invoice) => {
-                after_pending();
-                st.set_label(&format!(
-                    "Pending pembelian {invoice} disimpan. F7 untuk melanjutkan."
-                ));
+                status_pending.set_label(&match clear_pending() {
+                    Ok(()) => format!("Pending pembelian {invoice} disimpan. F7 untuk melanjutkan."),
+                    Err(e) => format!("Pending {invoice} disimpan; suplier gagal dimuat: {e}. F7 untuk melanjutkan."),
+                });
             }
-            Err(error) => st.set_label(&format!("Pending gagal: {error}")),
+            Err(e) => status_pending.set_label(&format!("Pending gagal: {e}")),
         }
     });
     let p = pool.clone();
     let data = lines.clone();
-    let mut st = status.clone();
-    let r = refresh.clone();
+    let mut status_restore = status.clone();
+    let refresh_restore = refresh.clone();
+    let source = pending_source.clone();
+    let reload_restore = reload_suppliers.clone();
     let invoice = view.input_faktur.clone();
-    let pt = view.choice_bayar.clone();
-    let dt = view.input_tgl.clone();
+    let payment = view.choice_bayar.clone();
+    let date = view.input_tgl.clone();
     let due = view.input_tempo.clone();
-    let supplier = view.choice_suplier.clone();
     let disc = view.input_discount.clone();
     let tax = view.input_tax.clone();
     restore.set_callback(move |_| {
         let Some(p) = &p else {
             return;
         };
-        if !data.borrow().is_empty() {
-            st.set_label("Simpan atau bersihkan keranjang sebelum membuka pending");
+        if !data.borrow().is_empty() || !invoice.value().trim().is_empty() || source.get().is_some()
+        {
+            status_restore.set_label("Simpan atau bersihkan draf sebelum membuka pending.");
             return;
         }
+        let data = data.clone();
+        let source = source.clone();
+        let mut reload = reload_restore.clone();
+        let mut refresh = refresh_restore.clone();
+        let mut invoice = invoice.clone();
+        let mut payment = payment.clone();
+        let mut date = date.clone();
+        let mut due = due.clone();
         let mut disc = disc.clone();
         let mut tax = tax.clone();
-        let supplier_ids = supplier_ids.clone();
-        let mut supplier = supplier.clone();
-        let data = data.clone();
-        let mut r = r.clone();
-        let mut invoice = invoice.clone();
-        let mut pt = pt.clone();
-        let mut dt = dt.clone();
-        let mut due = due.clone();
-        if let Err(e) = choose_pending(p, user.id, true, None, move |_id, payload| {
+        if let Err(e) = choose_pending(p, operator, true, None, move |id, payload| {
             let purchase: Purchase = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+            reload(Some(purchase.supplier))?;
             disc.set_value(&number(purchase.discount));
             tax.set_value(&purchase.tax_percent.to_string());
-            supplier.set_value(
-                supplier_ids
-                    .iter()
-                    .position(|id| *id == purchase.supplier)
-                    .map(|i| i as i32 + 1)
-                    .unwrap_or(0),
-            );
-            *data.borrow_mut() = purchase.lines;
             invoice.set_value(&purchase.invoice);
-            pt.set_value(if purchase.credit { 1 } else { 0 });
-            dt.set_value(&purchase.purchase_date);
-            if let Some(value) = purchase.due {
-                due.set_value(&value);
-            }
-            r();
+            payment.set_value(if purchase.credit { 1 } else { 0 });
+            date.set_value(&purchase.purchase_date);
+            due.set_value(purchase.due.as_deref().unwrap_or(
+                &(chrono::Local::now().date_naive() + chrono::Duration::days(30)).to_string(),
+            ));
+            *data.borrow_mut() = purchase.lines;
+            source.set(Some(id));
+            refresh();
             Ok(())
         }) {
-            st.set_label(&e);
+            status_restore.set_label(&e);
         }
     });
-    if pool.is_none() {
+    if pool.is_none() || !permitted {
         disable(&mut view.btn_simpan);
         disable(&mut pending);
         disable(&mut restore);
@@ -1555,19 +1908,53 @@ pub fn bind_purchase(view: &mut PembelianView, pool: Option<Pool>, user: User) {
         pending.clone(),
         restore.clone(),
     ];
+    let mut keyboard_buttons = [view.btn_back.clone(), remove.clone(), edit.clone()];
+    let mut cart = view.grid.clone();
+    let table = view.grid.table.clone();
+    let mut reload_show = reload_suppliers.clone();
     view.win.handle(move |window, event| {
+        if event == Event::Show {
+            let _ = reload_show(None);
+        }
         if window.visible_r()
             && fltk::app::modal().is_none()
             && matches!(event, Event::KeyDown | Event::Shortcut)
         {
             let key = fltk::app::event_key();
-            for (i, k) in [Key::F1, Key::F3, Key::F5, Key::F6, Key::F7]
+            if key == Key::F8 {
+                if cart.focused_row().is_none() {
+                    cart.select_first();
+                }
+                let _ = cart.table.take_focus();
+                return true;
+            }
+            if key == Key::F4 && !fltk::app::event_state().contains(Shortcut::Alt) {
+                edit.do_callback();
+                return true;
+            }
+            if key == Key::Delete && table.has_focus() {
+                remove.do_callback();
+                return true;
+            }
+            if event == Event::KeyDown && matches!(key, Key::Enter | Key::KPEnter) {
+                if table.has_focus() {
+                    edit.do_callback();
+                    return true;
+                }
+                for button in buttons.iter_mut().chain(keyboard_buttons.iter_mut()) {
+                    if button.has_focus() && button.active_r() {
+                        button.do_callback();
+                        return true;
+                    }
+                }
+            }
+            for (index, shortcut) in [Key::F1, Key::F3, Key::F5, Key::F6, Key::F7]
                 .iter()
                 .enumerate()
             {
-                if key == *k {
-                    if buttons[i].active() {
-                        buttons[i].do_callback();
+                if key == *shortcut {
+                    if buttons[index].active_r() {
+                        buttons[index].do_callback();
                     }
                     return true;
                 }
@@ -1576,12 +1963,12 @@ pub fn bind_purchase(view: &mut PembelianView, pool: Option<Pool>, user: User) {
         false
     });
     if pool.is_none() {
-        let p = db::demo::purchases().remove(0);
-        *lines.borrow_mut() = p.lines;
-        view.input_faktur.set_value(&p.invoice);
+        let preview = db::demo::purchases().remove(0);
+        *lines.borrow_mut() = preview.lines;
+        view.input_faktur.set_value(&preview.invoice);
         view.choice_suplier.set_value(1);
-        let mut r = refresh;
-        r();
+        let mut refresh = refresh;
+        refresh();
         view.status
             .set_label("Contoh pembelian. Penyimpanan dinonaktifkan pada mode contoh.");
     }

@@ -1,5 +1,7 @@
 # Audit fungsi POS — 24 November 2026
 
+Status terbaru, 18 Desember 2026: perbaikan master, lot fisik/opname, pending pembelian, laporan, retur/refund, dan regresi keyboard tersedia pada [audit alur selain penjualan](non-sales-audit.md). Batas dan hasil pengujian pada catatan bertanggal di bawah merupakan riwayat pemeriksaan sebelumnya.
+
 Proyek ini memiliki alur inti POS yang berjalan pada database: transaksi penjualan, penerimaan barang, stok per batch, kredit, pembayaran, retur, pending, dan struk. Pemeriksaan tidak hanya melihat keberadaan menu. Validasi dilakukan pada logika transaksi dan MariaDB sementara, tanpa memakai database apotek asli.
 
 ## Hasil pemeriksaan
@@ -38,7 +40,7 @@ Uji interaksi GUI untuk perubahan terbaru belum dijalankan karena automatic appr
 
 - Barcode masih satu kode per obat. Scan menambah satu satuan dasar; barcode berbeda untuk tiap kemasan/satuan belum didukung.
 - Retur berlaku untuk seluruh faktur. Riwayat stok/batch dan relasi suplier tidak dipulihkan oleh impor master obat.
-- Dashboard/laporan memuat omzet dan laba kotor. Biaya, cashflow, rekonsiliasi kas/shift, serta laba bersih belum tersedia.
+- Dashboard/laporan memuat omzet dan laba kotor. Rekap kas harian ditambahkan pada 18 Desember 2026; akuntansi biaya/laba bersih dan penutupan shift per karyawan belum tersedia.
 - Laporan barang mengalokasikan diskon secara proporsional dan membulatkan per baris; hasil alokasi dapat memiliki selisih pembulatan terhadap total invoice.
 - Master obat memiliki navigasi 100 per halaman. Pilihan obat dibatasi 200 hasil; laporan umum 500 baris, laporan rincian barang 10.000 baris per periode.
 
@@ -124,3 +126,9 @@ Build dan 22 uji headless lulus; satu uji database diabaikan. Uji checkout yang 
 ## Memperbarui instalasi
 
 Jalankan versi baru pada server terlebih dahulu untuk menambahkan kolom snapshot obat, lalu perbarui semua client. Migrasi tidak mengisi ulang data contoh atau pengaturan. Snapshot hanya tersedia untuk transaksi baru; identitas historis yang tidak pernah disimpan tidak dapat direkonstruksi. Login/sidebar otomatis membaca nama apotek yang sudah tersimpan pada database.
+
+## Opname, keyboard keranjang, dan rekap kas — 18 Desember 2026
+
+Perbaikan lanjutan menutup celah peran opname melalui menu master, mengganti hitungan total dengan hitungan per batch/ED, menambahkan menu dan pilihan Grid melalui keyboard, menyediakan edit jumlah item keranjang, serta menambahkan rekap kas harian. Pembelian memeriksa ulang konversi master dan fungsi transaksi menolak operator nonaktif. Detail perilaku, migrasi, validasi, serta batas tercatat pada [audit perbandingan POS](pos-gap-review.md#perbaikan-lanjutan--18-desember-2026).
+
+Build offline, 23 uji headless, dan workflow MariaDB sementara lulus. Workflow termasuk kas awal/cicilan/refund tanpa duplikasi, hitungan kas yang berubah, penolakan opname Kasir dan batch yang tidak cocok, perubahan satu batch, operator kartu stok, serta backup/pemulihan tabel kas. Database asli tidak digunakan. Skrip GUI sudah diperbarui tetapi belum dijalankan karena penolakan automatic approval review terhadap Xvfb sebelumnya; Windows, printer, scanner, dan LAN dua PC tetap membutuhkan pemeriksaan perangkat.

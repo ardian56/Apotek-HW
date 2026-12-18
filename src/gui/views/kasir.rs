@@ -39,6 +39,7 @@ pub struct KasirView {
     pub due_label: Frame,
     pub btn_back: Button,
     pub btn_remove: Button,
+    pub btn_edit_quantity: Button,
     pub btn_simpan: Button,
     pub btn_baru: Button,
     pub btn_pending: Button,
@@ -150,6 +151,9 @@ impl KasirView {
         let btn_remove = button(188, 552, 116, "Hapus [Del]", false);
         let btn_pending = button(320, 552, 140, "Pending [F6]", false);
         let btn_buka_pending = button(476, 552, 164, "Daftar pending [F7]", false);
+        let mut btn_edit_quantity = button(788, 552, 216, "Ubah jumlah [F4]", false);
+        btn_edit_quantity
+            .set_tooltip("F8 fokus keranjang; panah pilih barang; Enter atau F4 ubah jumlah.");
         let mut paper = choice(656, 528, 116, "Struk");
         paper.add_choice("58 mm|80 mm");
         paper.set_value(0);
@@ -185,6 +189,7 @@ impl KasirView {
             due_label,
             btn_back,
             btn_remove,
+            btn_edit_quantity,
             btn_simpan,
             btn_baru,
             btn_pending,

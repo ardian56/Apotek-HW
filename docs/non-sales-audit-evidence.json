@@ -1,0 +1,63 @@
+{
+  "audit_date": "2026-12-18",
+  "source_head": "55439ea (working tree)",
+  "real_database_used": false,
+  "historical_reproduction_before_fixes": {
+    "corrected_pending_original_remains": true,
+    "inactive_code_still_unique": true,
+    "inactive_product_hidden_stock": 10,
+    "inactive_supplier_accepted_on_purchase": true,
+    "master_purchase_unit": "Box",
+    "old_unpaid_invoice_hidden_by_default_period": true,
+    "physical_lot_after_opname": 30,
+    "physical_lot_expected": 20,
+    "physical_lot_receipts": 2,
+    "purchase_history_name_after": "Nama obat sekarang",
+    "purchase_history_name_before": "Paracetamol 500mg Tablet",
+    "stale_purchase_unit_accepted": "Strip",
+    "audit_date": "2026-12-18",
+    "source_head": "55439ea (working tree)",
+    "purpose": "Historical reproduction before fixes on a temporary copy; not current application behavior",
+    "real_database_used": false
+  },
+  "verification_after_fixes": {
+    "command": "python3 tests/database_workflow.py",
+    "database": "Temporary MariaDB Unix socket in /tmp; TCP disabled",
+    "database_transaction_workflow": "passed",
+    "database_non_sales_workflow": "passed",
+    "physical_lot_after_opname": 20,
+    "receipt_costs_and_ids_preserved": true,
+    "inactive_stock_visible_and_reactivation_available": true,
+    "old_unpaid_invoice_visible_with_all_dates": true,
+    "corrected_pending_source_consumed": true,
+    "case_only_pending_upsert_preserves_source": true,
+    "stale_purchase_unit_or_conversion_rejected": true,
+    "inactive_supplier_rejected_on_purchase": true,
+    "purchase_history_snapshot_preserved_after_rename": true,
+    "deferred_refund_cash_changes_on_actual_settlement": true,
+    "damaged_sales_return_increases_only_quarantine": true,
+    "search_before_pagination_601_master_501_reports": true,
+    "legacy_null_batch_readable": true,
+    "migration_repeat_succeeds": true,
+    "gui": {
+      "mode": "Isolated Linux Xvfb/X11 demo; original DISPLAY and WAYLAND_DISPLAY unset; GDK_BACKEND=x11",
+      "table_redraw.py": "passed",
+      "sidebar_layout.py": "passed",
+      "pos_workflow.py": "passed, no skipped checks",
+      "native_print_dialog_open_and_cancel": "passed with mouse and Ctrl+P; Escape cancels",
+      "native_print_jobs_submitted": 0,
+      "six_selected_barcode_codes_decode_at_150_and_200_percent": true,
+      "independent_settings_footer_receipt_credit_filter_chart_probe": "passed"
+    },
+    "headless": {
+      "passed": 29,
+      "database_workflows_run_separately": 2
+    },
+    "barcode_decode.py": "passed: 11 codes, 3 presets, all 6 mixed medicine vectors",
+    "hardware_not_verified": [
+      "Windows",
+      "physical scanner/printer",
+      "two-PC LAN"
+    ]
+  }
+}

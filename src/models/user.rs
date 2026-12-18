@@ -16,4 +16,12 @@ impl User {
     pub fn can_access_reports(&self) -> bool {
         matches!(self.role.to_uppercase().as_str(), "ADMIN" | "GUDANG")
     }
+
+    pub fn can_adjust_stock(&self) -> bool {
+        self.can_access_reports()
+    }
+
+    pub fn can_record_cash(&self) -> bool {
+        matches!(self.role.to_uppercase().as_str(), "ADMIN" | "KASIR")
+    }
 }

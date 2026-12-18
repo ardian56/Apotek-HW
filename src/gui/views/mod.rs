@@ -1,4 +1,5 @@
 pub mod app_shell;
+pub mod cash_recap;
 pub mod components;
 pub mod dashboard;
 pub mod form_obat;

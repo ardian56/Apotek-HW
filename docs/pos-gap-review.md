@@ -1,5 +1,7 @@
 # Perbandingan POS dan audit penggunaan tanpa mouse
 
+Perbaikan dan hasil pengujian terbaru pada 18 Desember 2026 tersedia pada [audit alur selain penjualan](non-sales-audit.md), termasuk stok nonaktif, lot fisik, refund tertunda, dan seleksi keyboard. Temuan bertanggal di bawah dipertahankan sebagai riwayat.
+
 Tanggal: 27 November 2026. Kode yang diperiksa: `9b46d5c`.
 
 Aplikasi sudah mempunyai fondasi POS apotek: penjualan tunai/kredit, rincian obat per faktur, stok batch dan ED, FEFO, konversi satuan, pembelian, pending, pembayaran piutang/hutang, retur, struk native, barcode massal, laporan, akun karyawan, serta cadangan lokal. Prioritas berikutnya adalah menyelesaikan akses keyboard, koreksi transaksi, dan beberapa kelemahan pada pencatatan stok.
@@ -18,9 +20,32 @@ Koreksi kebutuhan pengguna setelah audit: satuan saat input transaksi terkunci m
 
 Odoo dan ERPNext dipakai sebagai pembanding perilaku operasional. Arsitektur web, fitur restoran, layanan cloud, loyalty, dan modul akuntansi lengkap tidak menjadi kebutuhan otomatis proyek ini.
 
-## Kekurangan dan prioritas
+## Perbaikan lanjutan — 18 Desember 2026
 
-| Prioritas | Bagian | Keadaan sekarang | Perbaikan yang dibutuhkan |
+Empat prioritas lanjutan sudah diterapkan pada working tree dari `55439ea`:
+
+1. **Opname dan hak akses.** Setiap hitungan memilih batch/ED yang tepat. Semua batch, termasuk stok nol dan kedaluwarsa, dapat dihitung. Fungsi database mengunci operator aktif, memeriksa peran Admin/Gudang, lalu mengunci produk dan batch yang cocok. Snapshot stok yang berubah ditolak. Penyesuaian mencatat batch, alasan, operator, dan saldo total produk pada kartu stok. Kasir juga tidak dapat mengisi stok awal melalui formulir tambah obat.
+2. **Tabel dan menu melalui keyboard.** Grid mendukung panah, Home/End, PageUp/PageDown, Shift untuk rentang, Ctrl+panah untuk memindahkan fokus, Ctrl+Space untuk pilihan terpisah, dan Ctrl+A untuk halaman aktif. Fokus baris diberi garis. Menu/Shift+F10 membuka tindakan obat terfokus dan mempertahankan pilihan beberapa obat untuk barcode. Callback laporan tidak lagi menghapus pilihan rentang.
+3. **Jumlah keranjang.** F8 memfokuskan keranjang; panah memilih item; Enter/F4 mengubah jumlah. Satuan tetap dari master. Produk dimuat kembali berdasarkan ID dan stok layak jual diperiksa bersama item lain. Diskon rupiah mengikuti jumlah secara proporsional. Penolakan stok, konversi, ED, atau angka tidak mengubah keranjang. Harga/diskon tetap menggunakan alur input yang sudah ada; penyuntingan harga/diskon item lama tidak ditambahkan pada tahap ini.
+4. **Rekap kas harian.** Saldo awal, kas masuk/keluar dengan alasan/operator, kas seharusnya, kas fisik, selisih, waktu/operator hitungan tersedia melalui menu Transaksi. Admin/Kasir mencatat, Gudang membaca. Tidak ada langkah buka kasir wajib atau pembekuan penjualan. Saldo awal diisi per tanggal tanpa pemindahan otomatis dari hari sebelumnya. Semua pembayaran diperlakukan sebagai kas karena metode pembayaran belum dipisahkan. Cicilan dikurangkan dari header kumulatif untuk mendapatkan penerimaan/pengeluaran awal, lalu dihitung menurut tanggal pembayaran. Refund dihitung menurut tanggal retur. Penjualan yang diretur tetap masuk penerimaan awalnya.
+
+Pembelian sekarang memeriksa produk aktif dan konversi satuan master sebelum menambah batch. Penjualan, pembelian, pembayaran, dan retur menolak operator nonaktif. Opname tidak lagi menyediakan fungsi penyesuaian total yang membagi selisih ke batch berdasarkan ID.
+
+Rekap memakai satu kunci per apotek/tanggal sebelum kunci operator/faktur/stok. Hitungan menolak revisi yang berubah, termasuk ketika dua transaksi menghasilkan perubahan saldo neto nol. Transaksi setelah hitungan menandainya perlu dihitung ulang. Rekap ini bukan akuntansi laba bersih atau penutupan shift per karyawan. Retur parsial, metode pembayaran baru, dan perluasan pending/restore tetap mengikuti prioritas berikutnya.
+
+Migrasi menambah kolom operator kartu stok dan dua tabel kas. Perbarui server lebih dahulu, kemudian seluruh klien LAN; klien lama tidak mengikuti kunci/revisi kas. Data lama tanpa operator tetap ditampilkan dengan kolom kosong. Database apotek asli tidak dibuka selama pengembangan.
+
+Validasi: build offline, 23 uji headless, dan uji workflow MariaDB sementara lulus. Uji database mencakup opname tepat batch, penolakan Kasir/operator nonaktif/snapshot lama, rollback pembelian dengan konversi lama, cicilan beda hari, kembalian, refund, hak akses kas, revisi hitungan, serta backup/pemulihan rekap. Skrip GUI diperbarui untuk edit jumlah, menu keyboard, pilihan barcode terpisah, dan halaman kas. Skrip GUI belum dijalankan: automatic approval review sebelumnya menolak Xvfb. Interaksi lengkap pada Windows, scanner, printer, dan dua PC LAN belum diverifikasi; status “seluruh aplikasi tanpa mouse” belum dinyatakan.
+
+### Perpindahan fokus sidebar — 18 Desember 2026
+
+Panah tabel sebelumnya tidak menyediakan jalur kembali ke sidebar. Grid sekarang meneruskan panah kiri tanpa modifier ke shell sebelum navigasi tabel native menanganinya. F10 berpindah antara sidebar dan konten, termasuk dari input kasir. Sidebar menangani atas/bawah, Home/End, Enter/numpad Enter, serta kiri/kanan untuk kelompok dan halaman. Menu yang tidak aktif atau tersembunyi dilewati. Panah kanan pada halaman aktif serta F10 memulihkan fokus konten tanpa membuka ulang halaman. Pemilihan tabel dan draf kasir tetap tersedia.
+
+Panah teks, pilihan Ctrl/Shift, Menu/Shift+F10, shortcut transaksi, popup modal, dan fullscreen mempertahankan penanganannya. Build dan 24 uji headless lulus. Skrip GUI mencakup perpindahan sidebar dari rekap kas/riwayat penjualan serta pemulihan fokus scanner dengan F10; skrip ini belum dijalankan karena automatic approval review sebelumnya menolak Xvfb.
+
+## Kekurangan dan prioritas saat audit awal
+
+| Prioritas | Bagian | Keadaan saat audit awal | Perbaikan yang dibutuhkan |
 | --- | --- | --- | --- |
 | P0 | Hak akses perubahan stok | Kasir ditolak oleh menu Stok opname, tetapi bisa menjalankan opname melalui klik kanan Master Obat. | Periksa peran pada semua jalur perubahan stok dan catat operator. |
 | P1 | Keyboard menyeluruh | Kasir mempunyai shortcut; menu baris obat dan pilihan baris terpisah pada Grid belum mempunyai padanan keyboard. | Menu/Shift+F10, Ctrl+Space, urutan Tab yang jelas, serta pemulihan fokus yang konsisten. |
@@ -102,4 +127,4 @@ Angka laporan juga perlu definisi yang jelas: obat terlaris menjumlahkan subtota
 - `python3 tests/database_workflow.py`: satu uji alur database lulus pada MariaDB sementara, hanya melalui socket lokal di `/tmp`. Database apotek asli tidak dipakai.
 - Pembentukan struk, barcode, validasi, dan alur database yang sudah dicakup uji tidak membuktikan semua temuan baru sudah diperbaiki.
 - Interaksi GUI lengkap, scanner/printer fisik, dan dua PC Windows/LAN belum diverifikasi pada audit ini. Eksekusi Xvfb sebelumnya ditolak automatic approval review.
-- Audit ini menambahkan laporan; perilaku aplikasi belum diubah untuk menutup kekurangan yang ditemukan.
+- Bagian audit awal merekam keadaan sebelum perbaikan. Status pengembangan terbaru tercatat pada bagian Perbaikan lanjutan di atas.

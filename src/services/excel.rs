@@ -88,6 +88,63 @@ pub fn supplier_rows(path: &Path) -> Result<Vec<Vec<String>>, String> {
 mod tests {
     use super::*;
     #[test]
+    fn imported_barcodes_require_excel_text_and_report_the_row() {
+        let path = std::env::temp_dir().join(format!(
+            "apotek-barcode-import-{}.xlsx",
+            chrono::Utc::now().timestamp_micros()
+        ));
+        for code in [None, Some("000123"), Some("é123")] {
+            let mut workbook = Workbook::new();
+            let sheet = workbook.add_worksheet();
+            for (column, header) in [
+                "Kode Barcode",
+                "Nama Obat",
+                "Kategori",
+                "Satuan Dasar",
+                "Stok Minimal",
+                "Harga Beli Dasar",
+            ]
+            .iter()
+            .enumerate()
+            {
+                sheet.write_string(0, column as u16, *header).unwrap();
+            }
+            if let Some(code) = code {
+                sheet.write_string(1, 0, code).unwrap();
+            } else {
+                // A custom numeric display cannot prove the original scan text.
+                sheet
+                    .write_number_with_format(1, 0, 123, &Format::new().set_num_format("000000"))
+                    .unwrap();
+            }
+            for (column, value) in [
+                (1, "Vitamin C"),
+                (2, "Vitamin"),
+                (3, "Tablet"),
+                (4, "5"),
+                (5, "1000"),
+            ] {
+                sheet.write_string(1, column, value).unwrap();
+            }
+            workbook.save(&path).unwrap();
+            match code {
+                Some("000123") => {
+                    assert_eq!(import_products_from_excel(&path).unwrap()[0].code, "000123")
+                }
+                None => {
+                    let error = import_products_from_excel(&path).err().unwrap();
+                    assert!(error.contains("Baris 2") && error.contains("teks Excel"));
+                }
+                _ => assert!(import_products_from_excel(&path)
+                    .err()
+                    .unwrap()
+                    .contains("Baris 2")),
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn exported_master_can_be_imported() {
         let path = std::env::temp_dir().join(format!(
             "apotek-excel-{}.xlsx",
@@ -322,6 +379,17 @@ pub fn import_products_from_excel<P: AsRef<Path>>(
                 .to_string()
         };
         let code = cell(0);
+        if columns[0]
+            .and_then(|i| row.get(i))
+            .is_some_and(|value| matches!(value, Data::Int(_) | Data::Float(_)))
+        {
+            return Err(format!(
+                "Baris {}: barcode harus berupa teks Excel agar nol depan dan angka panjang tetap utuh. Format sel sebagai Teks, lalu masukkan ulang barcode.",
+                index + 2
+            ));
+        }
+        crate::services::barcode::validate_code(&code)
+            .map_err(|error| format!("Baris {}: {error}", index + 2))?;
         let name = cell(1);
         let base_unit = cell(3);
         if code.is_empty() || name.is_empty() || base_unit.is_empty() {

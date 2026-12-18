@@ -69,6 +69,12 @@ pub fn get_products(pool: &Pool, search: Option<&str>) -> Result<Vec<Product>> {
     hydrate_products(&mut conn, rows)
 }
 
+pub fn get_product_by_id(pool: &Pool, id: i32) -> Result<Option<Product>> {
+    let mut conn = pool.get_conn()?;
+    let rows: Vec<ProductRow> = conn.exec("SELECT id,code,name,category,supplier_id,base_unit,min_stock,buy_price,is_active,purchase_unit FROM products WHERE id=:id AND is_active=1", params! {"id"=>id})?;
+    Ok(hydrate_products(&mut conn, rows)?.pop())
+}
+
 fn hydrate_products(conn: &mut PooledConn, rows: Vec<ProductRow>) -> Result<Vec<Product>> {
     let mut products = Vec::with_capacity(rows.len());
 
@@ -94,7 +100,7 @@ fn hydrate_products(conn: &mut PooledConn, rows: Vec<ProductRow>) -> Result<Vec<
 
         // Ambil batches & hitung total stock
         let batches_sql = format!(
-            "SELECT id, batch_no, DATE_FORMAT(expired_date, '%Y-%m-%d'), stock, buy_price \
+            "SELECT id, COALESCE(batch_no,''), DATE_FORMAT(expired_date, '%Y-%m-%d'), stock, buy_price \
              FROM product_batches WHERE product_id = {} AND stock > 0 ORDER BY expired_date ASC",
             id
         );
@@ -176,17 +182,27 @@ pub fn generate_product_code(pool: &Pool) -> Result<String> {
     Err(input_error("Barcode sudah digunakan. Coba buat lagi."))
 }
 
+#[cfg(test)]
 pub fn update_product_barcode(pool: &Pool, id: i32, code: &str) -> Result<()> {
+    update_product_barcode_with_operator(pool, id, code, None)
+}
+
+pub fn update_product_barcode_for_operator(pool: &Pool, id: i32, code: &str, operator: i32) -> Result<()> {
+    update_product_barcode_with_operator(pool, id, code, Some(operator))
+}
+
+fn update_product_barcode_with_operator(pool: &Pool, id: i32, code: &str, operator: Option<i32>) -> Result<()> {
     let code = code.trim();
-    crate::services::barcode::Barcode::new(code).map_err(|e| input_error(&e))?;
+    crate::services::barcode::validate_code(code).map_err(|e| input_error(&e))?;
     let mut conn = pool.get_conn()?;
     let mut tx = conn.start_transaction(TxOpts::default())?;
+    if let Some(operator) = operator { super::operations::lock_operator(&mut tx, operator)?; }
     let existing: Option<i32> = tx.exec_first(
-        "SELECT id FROM products WHERE id=:id AND is_active=1 FOR UPDATE",
+        "SELECT id FROM products WHERE id=:id FOR UPDATE",
         params! {"id"=>id},
     )?;
     if existing.is_none() {
-        return Err(input_error("Obat tidak ditemukan atau sudah nonaktif"));
+        return Err(input_error("Obat tidak ditemukan"));
     }
     tx.exec_drop(
         "UPDATE products SET code=:code WHERE id=:id",
@@ -213,6 +229,10 @@ pub fn save_sale_fefo(pool: &Pool, mut sale: Sale) -> Result<Sale> {
     }
     let mut conn = pool.get_conn()?;
     let mut tx = conn.start_transaction(TxOpts::default())?;
+    super::cash::touch_day(
+        &mut tx,
+        sale.sale_date.split_whitespace().next().unwrap_or_default(),
+    )?;
     super::operations::lock_operator(&mut tx, sale.operator_id)?;
 
     // 1. Simpan Header Sales
@@ -284,7 +304,7 @@ pub fn save_sale_fefo(pool: &Pool, mut sale: Sale) -> Result<Sale> {
 
         // Ambil batch dengan kriteria FEFO (expired_date ASC) dengan SELECT FOR UPDATE
         let batch_rows: Vec<(i32, String, i32, f64)> = tx.exec(
-            "SELECT id, batch_no, stock, buy_price FROM product_batches \
+            "SELECT id, COALESCE(batch_no,''), stock, buy_price FROM product_batches \
              WHERE product_id = :pid AND stock > 0 AND (expired_date IS NULL OR expired_date > CURRENT_DATE) \
              ORDER BY expired_date IS NULL, expired_date ASC, id ASC FOR UPDATE",
             params! { "pid" => item.product_id },
@@ -335,13 +355,14 @@ pub fn save_sale_fefo(pool: &Pool, mut sale: Sale) -> Result<Sale> {
 
         // Catat Kartu Stok
         tx.exec_drop(
-            "INSERT INTO stock_cards (product_id, ref_type, ref_no, qty_in, qty_out, balance_after) \
-             SELECT :pid, 'PENJUALAN', :inv, 0, :qout, COALESCE(SUM(stock), 0) \
+            "INSERT INTO stock_cards (product_id, ref_type, ref_no, qty_in, qty_out, balance_after, operator_id) \
+             SELECT :pid, 'PENJUALAN', :inv, 0, :qout, COALESCE(SUM(stock), 0), :op \
              FROM product_batches WHERE product_id = :pid",
             params! {
                 "pid" => item.product_id,
                 "inv" => &sale.invoice_no,
                 "qout" => item.qty_in_base,
+                "op" => sale.operator_id,
             },
         )?;
     }
@@ -422,6 +443,13 @@ pub fn auto_migrate(pool: &Pool) -> Result<()> {
         ("sale_items", "product_name_snapshot", "VARCHAR(150) NULL"),
         ("customers", "is_active", "TINYINT(1) NOT NULL DEFAULT 1"),
         ("doctors", "is_active", "TINYINT(1) NOT NULL DEFAULT 1"),
+        ("stock_cards", "operator_id", "INT NULL"),
+        ("product_batches", "quarantine_stock", "INT NOT NULL DEFAULT 0"),
+        ("stock_cards", "quarantine_in", "INT NOT NULL DEFAULT 0"),
+        ("stock_cards", "quarantine_out", "INT NOT NULL DEFAULT 0"),
+        ("purchase_items", "product_code_snapshot", "VARCHAR(50) NULL"),
+        ("purchase_items", "product_name_snapshot", "VARCHAR(150) NULL"),
+        ("returns", "refund_due", "DECIMAL(15,2) NOT NULL DEFAULT 0"),
     ] {
         let exists: Option<u64> = conn.exec_first(
             "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=:t AND column_name=:c",
@@ -437,6 +465,7 @@ pub fn auto_migrate(pool: &Pool) -> Result<()> {
             }
         }
     }
+    conn.query_drop("UPDATE purchase_items i JOIN products p ON p.id=i.product_id SET i.product_code_snapshot=COALESCE(i.product_code_snapshot,p.code),i.product_name_snapshot=COALESCE(i.product_name_snapshot,p.name) WHERE i.product_code_snapshot IS NULL OR i.product_name_snapshot IS NULL")?;
     let users: u64 = conn.query_first("SELECT COUNT(*) FROM users")?.unwrap_or(0);
     if users == 0 {
         for stmt in SEED_SQL.split(';') {
@@ -482,6 +511,10 @@ pub struct NewProductInput {
 
 impl NewProductInput {
     pub fn validate(&self) -> Result<()> {
+        crate::services::barcode::validate_code(self.code.trim()).map_err(|e| input_error(&e))?;
+        if !self.units.iter().any(|(name,conversion,_)| name.trim().eq_ignore_ascii_case(self.base_unit.trim()) && *conversion==1) {
+            return Err(input_error("Satuan dasar wajib terdaftar dengan isi 1"));
+        }
         if self.code.trim().is_empty()
             || self.name.trim().is_empty()
             || self.base_unit.trim().is_empty()
@@ -524,6 +557,7 @@ pub struct ProductFilter {
     pub stock: i32,
     pub expiry: i32,
     pub page: usize,
+    pub active: i32,
 }
 
 pub fn product_page(
@@ -534,8 +568,8 @@ pub fn product_page(
     if let Some(pool) = pool {
         let mut conn = pool.get_conn().map_err(|e| e.to_string())?;
         let stock="COALESCE((SELECT SUM(b.stock) FROM product_batches b WHERE b.product_id=p.id AND b.stock>0),0)";
-        let condition=format!("p.is_active=1 AND (p.code LIKE :search OR p.name LIKE :search) AND (:category='' OR p.category=:category) AND (:supplier=0 OR p.supplier_id=:supplier) AND (:unit='' OR COALESCE(NULLIF(p.purchase_unit,''),p.base_unit)=:unit) AND (:stock=0 OR (:stock=1 AND {stock}>0) OR (:stock=2 AND {stock}>0 AND {stock}<=p.min_stock) OR (:stock=3 AND {stock}=0)) AND (:expiry=0 OR (:expiry=1 AND EXISTS(SELECT 1 FROM product_batches b WHERE b.product_id=p.id AND b.stock>0 AND b.expired_date<=CURRENT_DATE)) OR (:expiry=2 AND EXISTS(SELECT 1 FROM product_batches b WHERE b.product_id=p.id AND b.stock>0 AND b.expired_date>CURRENT_DATE AND b.expired_date<=DATE_ADD(CURRENT_DATE,INTERVAL 30 DAY))))");
-        let params = params! {"search"=>format!("%{}%",f.search.trim()),"category"=>&f.category,"supplier"=>f.supplier_id,"unit"=>&f.purchase_unit,"stock"=>f.stock,"expiry"=>f.expiry};
+        let condition=format!("(:active=2 OR p.is_active=IF(:active=1,0,1)) AND (p.code LIKE :search OR p.name LIKE :search) AND (:category='' OR p.category=:category) AND (:supplier=0 OR p.supplier_id=:supplier) AND (:unit='' OR COALESCE(NULLIF(p.purchase_unit,''),p.base_unit)=:unit) AND (:stock=0 OR (:stock=1 AND {stock}>0) OR (:stock=2 AND {stock}>0 AND {stock}<=p.min_stock) OR (:stock=3 AND {stock}=0)) AND (:expiry=0 OR (:expiry=1 AND EXISTS(SELECT 1 FROM product_batches b WHERE b.product_id=p.id AND b.stock>0 AND b.expired_date<=CURRENT_DATE)) OR (:expiry=2 AND EXISTS(SELECT 1 FROM product_batches b WHERE b.product_id=p.id AND b.stock>0 AND b.expired_date>CURRENT_DATE AND b.expired_date<=DATE_ADD(CURRENT_DATE,INTERVAL 30 DAY))))");
+        let params = params! {"search"=>format!("%{}%",f.search.trim()),"category"=>&f.category,"supplier"=>f.supplier_id,"unit"=>&f.purchase_unit,"stock"=>f.stock,"expiry"=>f.expiry,"active"=>f.active};
         let count: usize = conn
             .exec_first(
                 format!("SELECT COUNT(*) FROM products p WHERE {condition}"),
@@ -555,7 +589,8 @@ pub fn product_page(
     let all = super::demo::products()
         .into_iter()
         .filter(|p| {
-            (p.code.to_lowercase().contains(&search) || p.name.to_lowercase().contains(&search))
+            (f.active == 2 || p.is_active == (f.active != 1))
+                && (p.code.to_lowercase().contains(&search) || p.name.to_lowercase().contains(&search))
                 && (f.category.is_empty() || p.category == f.category)
                 && (f.supplier_id == 0 || p.supplier_id == Some(f.supplier_id))
                 && (f.purchase_unit.is_empty() || p.purchase_unit == f.purchase_unit)
@@ -592,8 +627,8 @@ pub fn product_filter_options(
 ) -> std::result::Result<(Vec<String>, Vec<String>), String> {
     if let Some(pool) = pool {
         let mut conn = pool.get_conn().map_err(|e| e.to_string())?;
-        let category=conn.query("SELECT DISTINCT category FROM products WHERE is_active=1 AND category IS NOT NULL ORDER BY category").map_err(|e|e.to_string())?;
-        let units=conn.query("SELECT DISTINCT COALESCE(NULLIF(purchase_unit,''),base_unit) FROM products WHERE is_active=1 ORDER BY 1").map_err(|e|e.to_string())?;
+        let category=conn.query("SELECT DISTINCT category FROM products WHERE category IS NOT NULL ORDER BY category").map_err(|e|e.to_string())?;
+        let units=conn.query("SELECT DISTINCT COALESCE(NULLIF(purchase_unit,''),base_unit) FROM products ORDER BY 1").map_err(|e|e.to_string())?;
         return Ok((category, units));
     }
     let data = super::demo::products();
@@ -616,12 +651,23 @@ pub fn insert_product(pool: &Pool, p: &NewProductInput) -> Result<i32> {
     p.validate()?;
     let mut conn = pool.get_conn()?;
     let mut tx = conn.start_transaction(TxOpts::default())?;
-    let id = insert_product_in_tx(&mut tx, p)?;
+    let id = insert_product_in_tx(&mut tx, p, None)?;
     tx.commit()?;
     Ok(id)
 }
 
-fn insert_product_in_tx(tx: &mut Transaction<'_>, p: &NewProductInput) -> Result<i32> {
+pub fn insert_product_for_operator(pool: &Pool, p: &NewProductInput, operator: i32) -> Result<i32> {
+    p.validate()?;
+    let mut conn = pool.get_conn()?;
+    let mut tx = conn.start_transaction(TxOpts::default())?;
+    if p.initial_stock > 0 { super::operations::lock_stock_operator(&mut tx, operator)?; }
+    else { super::operations::lock_operator(&mut tx, operator)?; }
+    let id = insert_product_in_tx(&mut tx, p, Some(operator))?;
+    tx.commit()?;
+    Ok(id)
+}
+
+fn insert_product_in_tx(tx: &mut Transaction<'_>, p: &NewProductInput, operator: Option<i32>) -> Result<i32> {
     tx.exec_drop(
         "INSERT INTO products (code, name, category, supplier_id, base_unit, purchase_unit, min_stock, buy_price, is_active) \
          VALUES (:code, :name, :cat, :sup, :unit, :purchase_unit, :min, :buy, 1)",
@@ -675,13 +721,14 @@ fn insert_product_in_tx(tx: &mut Transaction<'_>, p: &NewProductInput) -> Result
         let batch_id: i32 = tx.last_insert_id().unwrap_or(0) as i32;
 
         tx.exec_drop(
-            "INSERT INTO stock_cards (product_id, batch_id, ref_type, ref_no, qty_in, qty_out, balance_after) \
-             VALUES (:pid, :bid, 'OPNAME', 'STOK-AWAL', :qin, 0, :bal)",
+            "INSERT INTO stock_cards (product_id, batch_id, ref_type, ref_no, qty_in, qty_out, balance_after,operator_id) \
+             VALUES (:pid, :bid, 'OPNAME', 'STOK-AWAL', :qin, 0, :bal,:operator)",
             params! {
                 "pid" => prod_id,
                 "bid" => batch_id,
                 "qin" => p.initial_stock,
                 "bal" => p.initial_stock,
+                "operator" => operator,
             },
         )?;
     }
@@ -694,27 +741,50 @@ pub fn import_product_inputs(pool: &Pool, products: &[NewProductInput]) -> Resul
     import_product_inputs_progress(pool, products, |_| {})
 }
 
+#[cfg(test)]
 pub fn import_product_inputs_progress(
     pool: &Pool,
     products: &[NewProductInput],
-    mut progress: impl FnMut(usize),
+    progress: impl FnMut(usize),
 ) -> Result<()> {
+    import_product_inputs_progress_with_operator(pool,products,None,progress)
+}
+
+pub fn import_product_inputs_progress_for_operator(pool:&Pool, products:&[NewProductInput], operator:i32, progress:impl FnMut(usize))->Result<()> {
+    import_product_inputs_progress_with_operator(pool,products,Some(operator),progress)
+}
+
+fn import_product_inputs_progress_with_operator(pool:&Pool,products:&[NewProductInput],operator:Option<i32>,mut progress:impl FnMut(usize))->Result<()> {
     for product in products {
         product.validate()?;
     }
     let mut conn = pool.get_conn()?;
     let mut tx = conn.start_transaction(TxOpts::default())?;
+    if let Some(operator)=operator {
+        if products.iter().any(|product|product.initial_stock>0){super::operations::lock_stock_operator(&mut tx,operator)?;}
+        else {super::operations::lock_operator(&mut tx,operator)?;}
+    }
     for (index, product) in products.iter().enumerate() {
-        insert_product_in_tx(&mut tx, product)?;
+        insert_product_in_tx(&mut tx, product, operator)?;
         progress(index + 1);
     }
     tx.commit()
 }
 
+#[cfg(test)]
 pub fn update_product(pool: &Pool, id: i32, p: &NewProductInput) -> Result<()> {
+    update_product_with_operator(pool,id,p,None)
+}
+
+pub fn update_product_for_operator(pool: &Pool, id: i32, p: &NewProductInput, operator: i32) -> Result<()> {
+    update_product_with_operator(pool,id,p,Some(operator))
+}
+
+fn update_product_with_operator(pool: &Pool, id: i32, p: &NewProductInput, operator: Option<i32>) -> Result<()> {
     p.validate()?;
     let mut conn = pool.get_conn()?;
     let mut tx = conn.start_transaction(TxOpts::default())?;
+    if let Some(operator) = operator { super::operations::lock_operator(&mut tx, operator)?; }
     let unit: Option<String> = tx.exec_first(
         "SELECT base_unit FROM products WHERE id=:id FOR UPDATE",
         params! {"id"=>id},
@@ -735,6 +805,7 @@ pub fn update_product(pool: &Pool, id: i32, p: &NewProductInput) -> Result<()> {
     tx.commit()
 }
 
+#[cfg(test)]
 pub fn delete_products(pool: &Pool, ids: &[i32]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
@@ -750,25 +821,36 @@ pub fn delete_products(pool: &Pool, ids: &[i32]) -> Result<()> {
     pool.get_conn()?.exec_drop(sql, params)
 }
 
-// Supliers
-pub fn get_suppliers(pool: &Pool) -> Result<Vec<(i32, String, String, String)>> {
-    let mut conn = pool.get_conn()?;
-    let rows: Vec<(i32, String, Option<String>, Option<String>)> = conn.query(
-        "SELECT id, name, phone, address FROM suppliers WHERE is_active = 1 ORDER BY name ASC",
-    )?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, name, p, a)| {
-            (
-                id,
-                name,
-                p.unwrap_or_else(|| "-".to_string()),
-                a.unwrap_or_else(|| "-".to_string()),
-            )
-        })
-        .collect())
+pub fn set_product_active(pool: &Pool, ids: &[i32], active: bool, operator: i32) -> Result<()> {
+    if ids.is_empty() || ids.len()>1000 || ids.iter().any(|id|*id<=0) {return Err(input_error("Pilih obat yang valid"));}
+    let mut conn=pool.get_conn()?;
+    let mut tx=conn.start_transaction(TxOpts::default())?;
+    super::operations::lock_stock_operator(&mut tx,operator)?;
+    let placeholders=vec!["?";ids.len()].join(",");
+    let params=ids.iter().map(|id|Value::from(*id)).collect::<Vec<_>>();
+    let found:Vec<i32>=tx.exec(format!("SELECT id FROM products WHERE id IN ({placeholders}) ORDER BY id FOR UPDATE"),params.clone())?;
+    if found.len()!=ids.iter().collect::<std::collections::BTreeSet<_>>().len(){return Err(input_error("Obat tidak ditemukan"));}
+    let mut update_params=vec![Value::from(active)];
+    update_params.extend(params);
+    tx.exec_drop(format!("UPDATE products SET is_active=? WHERE id IN ({placeholders})"),update_params)?;
+    tx.commit()
 }
 
+pub fn supplier_choices(pool: &Pool, include_id: Option<i32>) -> Result<Vec<(i32,String,String,String)>> {
+    let rows: Vec<(i32,String,Option<String>,Option<String>,bool)>=pool.get_conn()?.exec("SELECT id,name,phone,address,is_active FROM suppliers WHERE is_active=1 OR id=:include ORDER BY is_active DESC,name,id",params!{"include"=>include_id})?;
+    Ok(rows.into_iter().map(|(id,name,phone,address,active)|(id,if active{name}else{format!("{name} (nonaktif)")},phone.unwrap_or_default(),address.unwrap_or_default())).collect())
+}
+
+pub fn get_all_suppliers(pool: &Pool) -> Result<Vec<(i32,String,String,String)>> {
+    let rows:Vec<(i32,String,Option<String>,Option<String>,bool)>=pool.get_conn()?.query("SELECT id,name,phone,address,is_active FROM suppliers ORDER BY is_active DESC,name,id")?;
+    Ok(rows.into_iter().map(|(id,name,phone,address,active)|(id,if active{name}else{format!("{name} (nonaktif)")},phone.unwrap_or_default(),address.unwrap_or_default())).collect())
+}
+
+pub fn get_purchase_price(pool: &Pool, product: i32, unit: &str) -> Result<Option<f64>> {
+    pool.get_conn()?.exec_first("SELECT i.buy_price FROM purchase_items i JOIN product_units u ON u.product_id=i.product_id AND u.unit_name=i.unit_name AND u.conversion_qty=i.conversion_qty WHERE i.product_id=:product AND i.unit_name=:unit ORDER BY i.id DESC LIMIT 1",params!{"product"=>product,"unit"=>unit})
+}
+
+// Suppliers
 pub fn insert_supplier(pool: &Pool, name: &str, phone: &str, address: &str) -> Result<i32> {
     let mut conn = pool.get_conn()?;
     conn.exec_drop(
@@ -827,70 +909,74 @@ pub fn insert_doctor(pool: &Pool, name: &str, sip_no: &str) -> Result<i32> {
     Ok(conn.last_insert_id() as i32)
 }
 
-// Users
-// Stock Opname
-pub fn get_stock_opname_items(pool: &Pool) -> Result<Vec<(i32, String, String, String, i32)>> {
-    let mut conn = pool.get_conn()?;
-    let rows: Vec<(i32, String, String, String, i32)> = conn.query(
-        "SELECT p.id, p.code, p.name, p.base_unit, COALESCE(SUM(b.stock), 0) AS total_stock \
-         FROM products p \
-         LEFT JOIN product_batches b ON p.id = b.product_id \
-         WHERE p.is_active = 1 \
-         GROUP BY p.id, p.code, p.name, p.base_unit \
-         ORDER BY p.name ASC",
-    )?;
-    Ok(rows)
+// Physical counts apply to an explicit batch, never to an arbitrary batch by ID.
+#[cfg(test)]
+pub fn get_stock_opname_items(
+    pool: &Pool,
+) -> Result<Vec<(i32, i32, String, String, String, String, String, i32)>> {
+    pool.get_conn()?.query("SELECT p.id,b.id,p.code,p.name,p.base_unit,b.batch_no,COALESCE(DATE_FORMAT(b.expired_date,'%Y-%m-%d'),'—'),b.stock FROM products p JOIN product_batches b ON b.product_id=p.id WHERE p.is_active=1 ORDER BY p.name,b.expired_date IS NULL,b.expired_date,b.id")
 }
 
-pub fn save_stock_opname_adjustment(
+#[cfg(test)]
+pub fn get_opname_batches(pool: &Pool, product: i32) -> Result<Vec<ProductBatch>> {
+    let rows: Vec<(i32,String,Option<String>,i32,f64)> = pool.get_conn()?.exec("SELECT id,COALESCE(batch_no,''),DATE_FORMAT(expired_date,'%Y-%m-%d'),stock,buy_price FROM product_batches WHERE product_id=:id ORDER BY expired_date IS NULL,expired_date,id",params! {"id"=>product})?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, batch_no, expired_date, stock, buy_price)| ProductBatch {
+                id,
+                product_id: product,
+                batch_no,
+                expired_date,
+                stock,
+                buy_price,
+            },
+        )
+        .collect())
+}
+
+#[cfg(test)]
+pub fn save_batch_stock_opname(
     pool: &Pool,
-    product_id: i32,
-    real_stock: i32,
+    product: i32,
+    batch: i32,
+    expected: i32,
+    quantity: i32,
     reason: &str,
+    operator: i32,
 ) -> Result<()> {
-    if real_stock < 0 || reason.trim().is_empty() {
+    if quantity < 0 || expected < 0 || reason.trim().is_empty() || reason.chars().count() > 50 {
         return Err(input_error(
-            "Stok tidak boleh negatif dan alasan wajib diisi",
+            "Stok tidak boleh negatif; alasan wajib diisi, maksimum 50 karakter",
         ));
     }
     let mut conn = pool.get_conn()?;
     let mut tx = conn.start_transaction(TxOpts::default())?;
-    let price: Option<f64> = tx.exec_first(
-        "SELECT buy_price FROM products WHERE id=:pid AND is_active=1 FOR UPDATE",
-        params! {"pid"=>product_id},
+    super::operations::lock_stock_operator(&mut tx, operator)?;
+    let active: Option<i32> = tx.exec_first(
+        "SELECT id FROM products WHERE id=:id AND is_active=1 FOR UPDATE",
+        params! {"id"=>product},
     )?;
-    let price = price.ok_or_else(|| input_error("Obat tidak ditemukan"))?;
-    let batches: Vec<(i32, i32)> = tx.exec(
-        "SELECT id,stock FROM product_batches WHERE product_id=:pid ORDER BY id DESC FOR UPDATE",
-        params! {"pid"=>product_id},
-    )?;
-    let current = batches.iter().map(|(_, n)| *n as i64).sum::<i64>();
-    let difference = real_stock as i64 - current;
-    if difference > 0 {
-        if let Some((id, stock)) = batches.first() {
-            tx.exec_drop(
-                "UPDATE product_batches SET stock=:stock WHERE id=:id",
-                params! {"stock"=>*stock as i64+difference,"id"=>id},
-            )?;
-        } else {
-            tx.exec_drop("INSERT INTO product_batches(product_id,batch_no,stock,buy_price) VALUES(:pid,'OPNAME',:stock,:price)",params!{"pid"=>product_id,"stock"=>real_stock,"price"=>price})?;
-        }
-    } else if difference < 0 {
-        let mut remaining = -difference;
-        for (id, stock) in batches {
-            let take = remaining.min(stock as i64);
-            remaining -= take;
-            tx.exec_drop(
-                "UPDATE product_batches SET stock = stock - :take WHERE id=:id",
-                params! {"take"=>take,"id"=>id},
-            )?;
-            if remaining == 0 {
-                break;
-            }
-        }
+    if active.is_none() {
+        return Err(input_error("Obat tidak aktif atau tidak ditemukan"));
     }
+    let stock: Option<i32> = tx.exec_first(
+        "SELECT stock FROM product_batches WHERE id=:batch AND product_id=:product FOR UPDATE",
+        params! {"batch"=>batch,"product"=>product},
+    )?;
+    let stock = stock.ok_or_else(|| input_error("Batch tidak ditemukan untuk obat ini"))?;
+    if stock != expected {
+        return Err(input_error(
+            "Stok batch berubah saat dihitung. Tutup, muat ulang, lalu hitung kembali.",
+        ));
+    }
+    let difference = quantity as i64 - stock as i64;
     if difference != 0 {
-        tx.exec_drop("INSERT INTO stock_cards(product_id,ref_type,ref_no,qty_in,qty_out,balance_after) VALUES(:pid,'OPNAME',:reason,:qin,:qout,:balance)",params!{"pid"=>product_id,"reason"=>reason,"qin"=>difference.max(0),"qout"=>(-difference).max(0),"balance"=>real_stock})?;
+        tx.exec_drop(
+            "UPDATE product_batches SET stock=:qty WHERE id=:id",
+            params! {"qty"=>quantity,"id"=>batch},
+        )?;
+        tx.exec_drop("INSERT INTO stock_cards(product_id,batch_id,ref_type,ref_no,qty_in,qty_out,balance_after,operator_id) SELECT :product,:batch,'OPNAME',:reason,:qin,:qout,COALESCE(SUM(stock),0),:op FROM product_batches WHERE product_id=:product",params! {"product"=>product,"batch"=>batch,"reason"=>reason.trim(),"qin"=>difference.max(0),"qout"=>(-difference).max(0),"op"=>operator})?;
     }
     tx.commit()
 }
@@ -931,9 +1017,19 @@ pub fn named_people(
         .collect())
 }
 
+#[cfg(test)]
 pub fn import_suppliers(pool: &Pool, rows: &[Vec<String>]) -> Result<()> {
+    import_suppliers_with_operator(pool,rows,None)
+}
+
+pub fn import_suppliers_for_operator(pool:&Pool,rows:&[Vec<String>],operator:i32)->Result<()> {
+    import_suppliers_with_operator(pool,rows,Some(operator))
+}
+
+fn import_suppliers_with_operator(pool: &Pool, rows: &[Vec<String>], operator:Option<i32>) -> Result<()> {
     let mut conn = pool.get_conn()?;
     let mut tx = conn.start_transaction(TxOpts::default())?;
+    if let Some(operator)=operator{super::operations::lock_operator(&mut tx,operator)?;}
     for row in rows {
         if row.len() != 7 || row[1].trim().is_empty() {
             return Err(input_error("Data suplier tidak lengkap"));

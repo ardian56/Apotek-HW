@@ -1,17 +1,19 @@
 use super::{
-    components::*, dashboard::DashboardView, kasir::KasirView, master_crud::MasterSimpleView,
-    master_obat::MasterObatView, pembelian::PembelianView, reports::ReportsView,
-    settings::SettingsView, stok_opname::StokOpnameView, transactions,
+    cash_recap::CashRecapView, components::*, dashboard::DashboardView, kasir::KasirView,
+    master_crud::MasterSimpleView, master_obat::MasterObatView, pembelian::PembelianView,
+    reports::ReportsView, settings::SettingsView, stok_opname::StokOpnameView, transactions,
 };
 use crate::{db::operations::ReportKind as R, gui::theme::AppTheme as T, models::User};
 use fltk::{
     button::Button,
     draw,
-    enums::{Align, Color, Event, Font, FrameType, Shortcut},
+    enums::{Align, Color, Event, Font, FrameType, Key, Shortcut},
     frame::Frame,
     group::Group,
     menu::{MenuButton, MenuFlag},
     prelude::*,
+    table::Table,
+    widget::Widget,
     window::Window,
 };
 use mysql::Pool;
@@ -39,6 +41,7 @@ const GROUPS: [(&str, &[&str]); 5] = [
             "Piutang",
             "Pembayaran",
             "Retur",
+            "Rekap kas",
         ],
     ),
     (
@@ -71,7 +74,67 @@ fn allowed(user: &User, name: &str) -> bool {
             ))
 }
 
-fn nav_button(label: &str, child: bool, expandable: bool) -> Button {
+// Native buttons/tables handle arrows before their parent window sees them.
+// Forward a shortcut event to the shell; popup windows keep their native behavior.
+pub(crate) fn forward_navigation(widget: &mut impl WidgetExt) -> bool {
+    if fltk::app::modal().is_some()
+        || fltk::app::event_state()
+            .intersects(Shortcut::Shift | Shortcut::Ctrl | Shortcut::Alt | Shortcut::Meta)
+    {
+        return false;
+    }
+    widget
+        .top_window()
+        .is_some_and(|mut window| window.handle_event(Event::Shortcut))
+}
+
+#[derive(Debug, PartialEq)]
+enum Navigation {
+    Menu,
+    Content,
+    Move(Key),
+    Activate,
+    Expand,
+    Collapse,
+}
+
+fn navigation(key: Key, modifiers: Shortcut, sidebar: bool, table: bool) -> Option<Navigation> {
+    if modifiers.intersects(Shortcut::Shift | Shortcut::Ctrl | Shortcut::Alt | Shortcut::Meta) {
+        return None;
+    }
+    if key == Key::F10 {
+        return Some(if sidebar {
+            Navigation::Content
+        } else {
+            Navigation::Menu
+        });
+    }
+    if sidebar {
+        match key {
+            Key::Up | Key::Down | Key::Home | Key::End => Some(Navigation::Move(key)),
+            Key::Left => Some(Navigation::Collapse),
+            Key::Right => Some(Navigation::Expand),
+            Key::Enter | Key::KPEnter => Some(Navigation::Activate),
+            _ => None,
+        }
+    } else if table && key == Key::Left {
+        Some(Navigation::Menu)
+    } else {
+        None
+    }
+}
+
+fn navigation_index(index: usize, count: usize, key: Key) -> usize {
+    match key {
+        Key::Up => index.saturating_sub(1),
+        Key::Down => (index + 1).min(count.saturating_sub(1)),
+        Key::Home => 0,
+        Key::End => count.saturating_sub(1),
+        _ => index,
+    }
+}
+
+fn nav_button(label: &str, child: bool, expanded: Option<Rc<Cell<bool>>>) -> Button {
     let mut b = Button::new(
         if child { 24 } else { 12 },
         0,
@@ -79,19 +142,34 @@ fn nav_button(label: &str, child: bool, expandable: bool) -> Button {
         if child { 32 } else { 40 },
         None,
     );
-    b.set_label(label);
+    b.set_label(menu_label(label));
     b.set_frame(FrameType::NoBox);
     b.set_color(Color::White);
     b.set_label_color(T::TEXT_BODY);
+    b.super_handle_first(false);
     let hovered = Rc::new(Cell::new(false));
     let hover = hovered.clone();
-    b.handle(move |b, event| match event {
-        Event::Enter | Event::Leave => {
-            hover.set(event == Event::Enter);
-            b.redraw();
-            true
+    b.handle(move |b, event| {
+        if event == Event::KeyDown
+            && navigation(
+                fltk::app::event_key(),
+                fltk::app::event_state(),
+                true,
+                false,
+            )
+            .is_some()
+            && forward_navigation(b)
+        {
+            return true;
         }
-        _ => false,
+        match event {
+            Event::Enter | Event::Leave => {
+                hover.set(event == Event::Enter);
+                b.redraw();
+                true
+            }
+            _ => false,
+        }
     });
     b.draw(move |b| {
         let bg = if hovered.get() && b.active_r() && b.color() == Color::White {
@@ -121,10 +199,10 @@ fn nav_button(label: &str, child: bool, expandable: bool) -> Button {
             b.h(),
             Align::Left | Align::Inside,
         );
-        if expandable {
+        if let Some(expanded) = &expanded {
             let x = b.x() + b.w() - 18;
             let y = b.y() + b.h() / 2;
-            if b.value() {
+            if expanded.get() {
                 draw::draw_line(x - 3, y - 2, x, y + 1);
                 draw::draw_line(x, y + 1, x + 3, y - 2);
             } else {
@@ -147,8 +225,17 @@ fn nav_button(label: &str, child: bool, expandable: bool) -> Button {
     b
 }
 
+fn menu_label(name: &str) -> &str {
+    match name {
+        "Pembayaran" => "Riwayat pembayaran",
+        "Retur" => "Riwayat retur",
+        _ => name,
+    }
+}
+
 struct Sidebar {
     headers: Vec<Button>,
+    expanded_headers: Vec<Rc<Cell<bool>>>,
     rows: Vec<Vec<(&'static str, Button)>>,
     active: &'static str,
     expanded: Option<usize>,
@@ -157,6 +244,92 @@ struct Sidebar {
 }
 
 impl Sidebar {
+    fn visible_buttons(&self) -> Vec<Button> {
+        self.headers
+            .iter()
+            .enumerate()
+            .flat_map(|(index, header)| {
+                std::iter::once(header.clone())
+                    .chain(self.rows[index].iter().map(|(_, b)| b.clone()))
+            })
+            .filter(|button| button.active_r() && button.visible_r())
+            .collect()
+    }
+
+    fn focus_active(&self) {
+        let buttons = self.visible_buttons();
+        let active = buttons
+            .iter()
+            .find(|button| button.label() == menu_label(self.active))
+            .cloned()
+            .or_else(|| {
+                GROUPS
+                    .iter()
+                    .position(|(label, rows)| *label == self.active || rows.contains(&self.active))
+                    .map(|index| self.headers[index].clone())
+            })
+            .filter(|button| button.active_r() && button.visible_r())
+            .or_else(|| buttons.first().cloned());
+        if let Some(mut button) = active {
+            let _ = button.take_focus();
+        }
+    }
+
+    fn move_focus(&self, key: Key) {
+        let buttons = self.visible_buttons();
+        let index = buttons
+            .iter()
+            .position(|button| button.has_focus())
+            .unwrap_or(0);
+        if let Some(mut button) = buttons
+            .get(navigation_index(index, buttons.len(), key))
+            .cloned()
+        {
+            let _ = button.take_focus();
+        }
+    }
+
+    fn focused_button(&self) -> Option<Button> {
+        self.visible_buttons()
+            .into_iter()
+            .find(|button| button.has_focus())
+    }
+
+    fn collapse(&mut self) {
+        if let Some(index) = self.headers.iter().position(|button| button.has_focus()) {
+            if self.expanded == Some(index) {
+                self.expanded = None;
+                self.layout();
+            }
+        } else if let Some(index) = self
+            .rows
+            .iter()
+            .position(|rows| rows.iter().any(|(_, button)| button.has_focus()))
+        {
+            self.headers[index].clone().take_focus().ok();
+        }
+    }
+
+    // Return a leaf action to invoke after releasing the sidebar borrow.
+    fn expand(&mut self) -> Option<Button> {
+        let Some(index) = self.headers.iter().position(|button| button.has_focus()) else {
+            return self.focused_button();
+        };
+        if self.rows[index].is_empty() {
+            return Some(self.headers[index].clone());
+        }
+        self.expanded = Some(index);
+        self.layout();
+        if let Some((_, mut child)) = self.rows[index]
+            .iter()
+            .find(|(_, button)| button.active_r())
+            .cloned()
+        {
+            let _ = child.take_focus();
+        }
+        None
+    }
+
     fn activate(&mut self, name: &'static str) {
         self.active = match name {
             "Penjualan baru" => "Penjualan",
@@ -173,9 +346,9 @@ impl Sidebar {
             Some(index)
         };
         self.breadcrumb.set_label(&if GROUPS[index].1.is_empty() {
-            name.into()
+            menu_label(name).into()
         } else {
-            format!("{} / {name}", GROUPS[index].0)
+            format!("{} / {}", GROUPS[index].0, menu_label(name))
         });
         self.layout();
     }
@@ -187,7 +360,8 @@ impl Sidebar {
         let mut y = 116;
         for (i, header) in self.headers.iter_mut().enumerate() {
             header.resize(12, y, 164, header_height);
-            header.set_value(self.expanded == Some(i));
+            // Keep expansion separate from the native button's press/release state.
+            self.expanded_headers[i].set(self.expanded == Some(i));
             let selected = GROUPS[i].0 == self.active;
             let in_group = GROUPS[i].1.contains(&self.active);
             header.set_color(if selected {
@@ -240,6 +414,36 @@ struct Pages {
 }
 
 impl Pages {
+    fn focus_content(&self, previous: &Option<Widget>) {
+        let page = self
+            .cache
+            .borrow()
+            .values()
+            .find(|window| window.visible_r())
+            .cloned();
+        if let Some(mut page) = page {
+            let target = previous
+                .clone()
+                .filter(|widget| {
+                    !widget.was_deleted()
+                        && widget.visible_r()
+                        && widget.active_r()
+                        && widget.inside(&page)
+                })
+                .or_else(|| {
+                    fltk::app::focus()
+                        .filter(|widget| widget.inside(&page))
+                        .map(|widget| widget.as_base_widget())
+                });
+            if let Some(mut target) = target {
+                if target.take_focus().is_ok() {
+                    return;
+                }
+            }
+            let _ = page.take_focus();
+        }
+    }
+
     fn open(&self, name: &'static str) {
         if !allowed(&self.user, name) {
             return;
@@ -290,12 +494,13 @@ impl Pages {
                 "Piutang" => ReportsView::new(pool.clone(), user.clone(), vec![R::Receivables]).win,
                 "Pembayaran" => ReportsView::new(pool.clone(), user.clone(), vec![R::Payments]).win,
                 "Retur" => ReportsView::new(pool.clone(), user.clone(), vec![R::Returns]).win,
-                "Obat" => MasterObatView::new(pool.clone()).win,
-                "Suplier" => MasterSimpleView::suplier(pool.clone()).win,
-                "Pelanggan" => MasterSimpleView::pelanggan(pool.clone()).win,
-                "Sales" => MasterSimpleView::sales(pool.clone()).win,
-                "Operator" => MasterSimpleView::karyawan(pool.clone()).win,
-                "Stok opname" => StokOpnameView::new(pool.clone()).win,
+                "Rekap kas" => CashRecapView::new(pool.clone(), user.clone()).win,
+                "Obat" => MasterObatView::new(pool.clone(), user.clone()).win,
+                "Suplier" => MasterSimpleView::suplier(pool.clone(), user.clone()).win,
+                "Pelanggan" => MasterSimpleView::pelanggan(pool.clone(), user.clone()).win,
+                "Sales" => MasterSimpleView::sales(pool.clone(), user.clone()).win,
+                "Operator" => MasterSimpleView::karyawan(pool.clone(), user.clone()).win,
+                "Stok opname" => StokOpnameView::new(pool.clone(), user.clone()).win,
                 "Kartu stok" => {
                     ReportsView::new(pool.clone(), user.clone(), vec![R::StockCards, R::Stock]).win
                 }
@@ -372,6 +577,8 @@ impl AppShell {
         let mut win = Window::default()
             .with_size(width, height)
             .with_label(&format!("{name} · Kasir"));
+        // Consume shell navigation once before native dispatch reaches children.
+        win.super_handle_first(false);
         win.set_color(T::BG_APP);
         let mut sidebar_group = Group::new(0, 0, SIDEBAR_WIDTH, height, None);
         sidebar_group.set_frame(FrameType::FlatBox);
@@ -389,21 +596,24 @@ impl AppShell {
         brand.set_label_color(T::TEXT_TITLE);
         let mut subtitle = text(24, 62, 152, 18, "Kasir & persediaan", 11, false);
         subtitle.set_label_color(T::TEXT_MUTED);
-        let mut caption = text(26, 92, 144, 18, "Menu utama", 11, false);
+        let mut caption = text(26, 92, 144, 18, "Menu utama [F10]", 11, false);
         caption.set_label_color(T::TEXT_MUTED);
         let mut headers = Vec::new();
+        let mut expanded_headers = Vec::new();
         let mut rows = Vec::new();
         for (label, children) in GROUPS {
-            let mut header = nav_button(label, false, !children.is_empty());
+            let expanded = Rc::new(Cell::new(false));
+            let mut header = nav_button(label, false, (!children.is_empty()).then(|| expanded.clone()));
             if children.is_empty() && !allowed(&user, label) {
                 header.deactivate();
             }
             headers.push(header);
+            expanded_headers.push(expanded);
             rows.push(
                 children
                     .iter()
                     .map(|name| {
-                        let mut b = nav_button(name, true, false);
+                        let mut b = nav_button(name, true, None);
                         if !allowed(&user, name) {
                             b.deactivate();
                         }
@@ -498,6 +708,7 @@ impl AppShell {
         win.set_callback(close_application_window);
         let sidebar = Rc::new(RefCell::new(Sidebar {
             headers,
+            expanded_headers,
             rows,
             active: "Ringkasan",
             expanded: None,
@@ -537,7 +748,66 @@ impl AppShell {
             line.resize(SIDEBAR_WIDTH, HEADER_HEIGHT - 1, width - SIDEBAR_WIDTH, 1);
             window.redraw();
         });
-        enable_fullscreen(&mut win);
+        let navigation_pages = pages.clone();
+        let mut previous_content = None::<Widget>;
+        win.handle(move |window, event| {
+            if handle_fullscreen(window, event) {
+                return true;
+            }
+            if !window.visible_r()
+                || fltk::app::modal().is_some()
+                || !matches!(event, Event::KeyDown | Event::Shortcut)
+            {
+                return false;
+            }
+            let focus = fltk::app::focus();
+            let in_sidebar = focus
+                .as_ref()
+                .is_some_and(|widget| widget.inside(&navigation_pages.sidebar.borrow().group));
+            let in_table = focus
+                .as_ref()
+                .is_some_and(|widget| Table::from_dyn_widget(widget).is_some());
+            let Some(action) = navigation(
+                fltk::app::event_key(),
+                fltk::app::event_state(),
+                in_sidebar,
+                in_table,
+            ) else {
+                return false;
+            };
+            match action {
+                Navigation::Menu => {
+                    previous_content = focus.map(|widget| widget.as_base_widget());
+                    navigation_pages.sidebar.borrow().focus_active();
+                }
+                Navigation::Content => navigation_pages.focus_content(&previous_content),
+                Navigation::Move(key) => navigation_pages.sidebar.borrow().move_focus(key),
+                Navigation::Collapse => navigation_pages.sidebar.borrow_mut().collapse(),
+                Navigation::Expand | Navigation::Activate => {
+                    let button = if action == Navigation::Expand {
+                        navigation_pages.sidebar.borrow_mut().expand()
+                    } else {
+                        navigation_pages.sidebar.borrow().focused_button()
+                    };
+                    if let Some(mut button) = button {
+                        let leaf = !GROUPS
+                            .iter()
+                            .any(|(label, rows)| *label == button.label() && !rows.is_empty());
+                        let open_page = action == Navigation::Activate
+                            || button.label() != menu_label(navigation_pages.sidebar.borrow().active);
+                        if open_page {
+                            button.do_callback();
+                        }
+                        if leaf {
+                            navigation_pages.focus_content(&previous_content);
+                        } else {
+                            let _ = button.take_focus();
+                        }
+                    }
+                }
+            }
+            true
+        });
         {
             let mut nav = sidebar.borrow_mut();
             for (i, b) in nav.headers.iter_mut().enumerate() {
@@ -591,6 +861,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pane_navigation_leaves_table_and_input_keys_available() {
+        assert_eq!(
+            navigation(Key::Left, Shortcut::None, false, true),
+            Some(Navigation::Menu)
+        );
+        assert_eq!(navigation(Key::Left, Shortcut::None, false, false), None);
+        assert_eq!(navigation(Key::Right, Shortcut::None, false, false), None);
+        assert_eq!(
+            navigation(Key::F10, Shortcut::None, false, false),
+            Some(Navigation::Menu)
+        );
+        assert_eq!(
+            navigation(Key::F10, Shortcut::None, true, false),
+            Some(Navigation::Content)
+        );
+        assert_eq!(
+            navigation(Key::Right, Shortcut::None, true, false),
+            Some(Navigation::Expand)
+        );
+        assert_eq!(
+            navigation(Key::Enter, Shortcut::None, true, false),
+            Some(Navigation::Activate)
+        );
+        assert_eq!(
+            navigation(Key::KPEnter, Shortcut::None, true, false),
+            Some(Navigation::Activate)
+        );
+        assert_eq!(
+            navigation(Key::Left, Shortcut::None, true, false),
+            Some(Navigation::Collapse)
+        );
+        for key in [Key::Up, Key::Down, Key::Home, Key::End] {
+            assert_eq!(
+                navigation(key, Shortcut::None, true, false),
+                Some(Navigation::Move(key))
+            );
+            assert_eq!(navigation(key, Shortcut::None, false, true), None);
+        }
+        for modifiers in [
+            Shortcut::Shift,
+            Shortcut::Ctrl,
+            Shortcut::Alt,
+            Shortcut::Meta,
+        ] {
+            for key in [Key::F10, Key::Left, Key::Down] {
+                assert_eq!(navigation(key, modifiers, true, false), None);
+            }
+        }
+        for key in [
+            Key::F1,
+            Key::F2,
+            Key::F3,
+            Key::F4,
+            Key::F5,
+            Key::F6,
+            Key::F7,
+            Key::F8,
+            Key::F11,
+            Key::Escape,
+            Key::Tab,
+        ] {
+            assert_eq!(navigation(key, Shortcut::None, true, false), None);
+        }
+        assert_eq!(navigation_index(0, 4, Key::Up), 0);
+        assert_eq!(navigation_index(3, 4, Key::Down), 3);
+        assert_eq!(navigation_index(0, 4, Key::Down), 1);
+        assert_eq!(navigation_index(2, 4, Key::Up), 1);
+        assert_eq!(navigation_index(2, 4, Key::Home), 0);
+        assert_eq!(navigation_index(0, 4, Key::End), 3);
+        assert_eq!(navigation_index(0, 0, Key::Down), 0);
+    }
+
+    #[test]
     fn navigation_keeps_cashier_and_warehouse_permissions() {
         let mut user = User {
             id: 1,
@@ -600,11 +943,16 @@ mod tests {
         };
         assert!(allowed(&user, "Penjualan baru"));
         assert!(allowed(&user, "Obat"));
+        assert!(allowed(&user, "Rekap kas"));
+        assert!(user.can_record_cash());
+        assert!(!user.can_adjust_stock());
         assert!(!allowed(&user, "Pembelian baru"));
         assert!(!allowed(&user, "Pengaturan"));
         user.role = "GUDANG".into();
         assert!(allowed(&user, "Pembelian baru"));
         assert!(allowed(&user, "Stok opname"));
+        assert!(user.can_adjust_stock());
+        assert!(!user.can_record_cash());
         assert!(!allowed(&user, "Operator"));
         user.role = "ADMIN".into();
         assert!(allowed(&user, "Pengaturan"));

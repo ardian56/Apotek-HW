@@ -4,7 +4,12 @@ use crate::{
     gui::theme::AppTheme as T,
     services,
 };
-use fltk::{misc::Progress, prelude::*, window::Window};
+use fltk::{
+    enums::{Align, Event, Key},
+    misc::Progress,
+    prelude::*,
+    window::Window,
+};
 use mysql::Pool;
 use std::{cell::RefCell, rc::Rc};
 
@@ -13,24 +18,25 @@ enum ImportMessage {
     Finished(Result<usize, String>),
 }
 
-pub fn show(pool: Pool, updated: impl FnMut() + 'static) {
+pub fn show(pool: Pool, operator: i32, updated: impl FnMut() + 'static) {
     let mut win = Window::default()
         .with_size(640, 340)
-        .with_label("Impor obat");
+        .with_label("Impor obat baru");
     win.set_color(T::BG_APP);
-    text(24, 20, 592, 30, "Impor master obat", 22, true);
-    text(
+    text(24, 20, 592, 30, "Impor obat baru", 22, true);
+    let mut explanation = text(
         24,
         60,
         592,
         38,
-        "Unduh template, isi data obat, lalu pilih berkas. Stok masuk dicatat melalui pembelian.",
+        "Hanya menambah obat baru. Kode yang sudah terdaftar membatalkan seluruh impor. Edit obat lewat master; stok masuk lewat pembelian.",
         12,
         false,
     );
+    explanation.set_align(Align::Left | Align::Inside | Align::Wrap);
     let mut template = button(24, 116, 228, "Unduh template Excel", false);
     let mut file = button(268, 116, 164, "Pilih file Excel", false);
-    let mut start = button(448, 116, 168, "Mulai impor", true);
+    let mut start = button(448, 116, 168, "Impor baru [F3]", true);
     let mut caption = text(24, 166, 592, 26, "Belum ada berkas dipilih", 12, false);
     let mut progress = Progress::new(24, 210, 592, 28, None);
     progress.set_minimum(0.0);
@@ -38,12 +44,13 @@ pub fn show(pool: Pool, updated: impl FnMut() + 'static) {
     progress.set_value(0.0);
     progress.set_selection_color(T::PRIMARY);
     let mut status = text(24, 258, 592, 48, "", 12, false);
+    status.set_align(Align::Left | Align::Inside | Align::Wrap);
     let path = Rc::new(RefCell::new(None::<std::path::PathBuf>));
     let mut st = status.clone();
     template.set_callback(move |_| {
         if let Some(path) = save_path("Template impor obat", "Excel\t*.xlsx") {
             match services::export_products_to_excel(&[], path) {
-                Ok(()) => st.set_label("Template disimpan"),
+                Ok(()) => st.set_label("Template disimpan. Isi barcode sebagai teks Excel."),
                 Err(e) => st.set_label(&e),
             }
         }
@@ -61,6 +68,8 @@ pub fn show(pool: Pool, updated: impl FnMut() + 'static) {
         }
     });
     let updated = Rc::new(RefCell::new(updated));
+    let mut file_key = file.clone();
+    let mut template_key = template.clone();
     let w = win.clone();
     start.set_callback(move |button| {
         let Some(path) = path.borrow().clone() else {
@@ -113,7 +122,7 @@ pub fn show(pool: Pool, updated: impl FnMut() + 'static) {
             let result = result.and_then(|inputs| {
                 let count = inputs.len();
                 let sender = tx.clone();
-                db::import_product_inputs_progress(&p, &inputs, move |n| {
+                db::import_product_inputs_progress_for_operator(&p, &inputs, operator, move |n| {
                     let _ = sender.send(ImportMessage::Progress(n, count));
                 })
                 .map(|_| count)
@@ -181,8 +190,41 @@ pub fn show(pool: Pool, updated: impl FnMut() + 'static) {
             }
         });
     });
+    let mut start_key = start.clone();
+    let mut initial = file_key.clone();
+    win.handle(move |window, event| {
+        if !matches!(event, Event::KeyDown | Event::Shortcut) {
+            return false;
+        }
+        match fltk::app::event_key() {
+            Key::Escape => {
+                if start_key.active_r() {
+                    close_modal(window);
+                }
+                true
+            }
+            Key::F3 if start_key.active_r() => {
+                start_key.do_callback();
+                true
+            }
+            Key::Enter | Key::KPEnter if event == Event::KeyDown => {
+                if start_key.has_focus() && start_key.active_r() {
+                    start_key.do_callback();
+                } else if file_key.has_focus() && file_key.active_r() {
+                    file_key.do_callback();
+                } else if template_key.has_focus() && template_key.active_r() {
+                    template_key.do_callback();
+                } else {
+                    return false;
+                }
+                true
+            }
+            _ => false,
+        }
+    });
     win.end();
     win.make_modal(true);
     win.set_callback(close_modal);
     win.show();
+    let _ = initial.take_focus();
 }

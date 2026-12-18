@@ -356,6 +356,7 @@ pub fn purchases() -> Vec<Purchase> {
         .iter()
         .enumerate()
         .map(|(index, (ago, supplier, credit, lines))| Purchase {
+            pending_id: None,
             invoice: format!("CTH-PB-{:03}", index + 1),
             purchase_date: day(*ago),
             supplier: *supplier,
@@ -372,14 +373,16 @@ pub fn purchases() -> Vec<Purchase> {
                 .iter()
                 .map(|(pid, qty, unit)| {
                     let p = &products[*pid];
-                    let u = &p.units[*unit];
+                    let original = &p.units[*unit];
+                    let u = p.units.iter().find(|u|u.unit_name==p.purchase_unit).unwrap();
+                    let qty = (*qty * original.conversion_qty + u.conversion_qty - 1) / u.conversion_qty;
                     PurchaseLine {
                         product_id: p.id,
                         code: p.code.clone(),
                         name: p.name.clone(),
                         unit: u.unit_name.clone(),
                         conversion: u.conversion_qty,
-                        qty: *qty,
+                        qty,
                         price: p.buy_price * u.conversion_qty as f64,
                         discount: 0.0,
                         batch: format!("CTH-PB-{:03}-{:03}", index + 1, p.id),
@@ -454,6 +457,8 @@ pub fn invoice(sale: bool, id: i32) -> Result<InvoiceDetails, String> {
             received: sale.paid_amount,
             change: sale.change_amount,
             returned: id == 9,
+            discount: sale.discount,
+            tax_percent: 0.0,
             items,
         })
     } else {
@@ -461,7 +466,8 @@ pub fn invoice(sale: bool, id: i32) -> Result<InvoiceDetails, String> {
             .into_iter()
             .nth(id.checked_sub(1).ok_or("Faktur contoh tidak ditemukan")? as usize)
             .ok_or("Faktur contoh tidak ditemukan")?;
-        let total = purchase.lines.iter().map(PurchaseLine::total).sum();
+        let subtotal: f64 = purchase.lines.iter().map(PurchaseLine::total).sum();
+        let total = ((subtotal-purchase.discount)*(1.0+purchase.tax_percent/100.0)*100.0).round()/100.0;
         let items = purchase
             .lines
             .iter()
@@ -495,6 +501,8 @@ pub fn invoice(sale: bool, id: i32) -> Result<InvoiceDetails, String> {
             received: if purchase.credit { 20000.0 } else { total },
             change: 0.0,
             returned: false,
+            discount: purchase.discount,
+            tax_percent: purchase.tax_percent,
             items,
         })
     }
@@ -607,7 +615,7 @@ pub fn report(kind: ReportKind, from: &str, to: &str) -> Vec<Vec<String>> {
             day(0),
             sales[8].grand_total.to_string(),
             sales[8].grand_total.to_string(),
-            "Kemasan rusak, retur contoh".into(),
+            "Barang layak jual, retur contoh".into(),
         ]],
         ReportKind::Stock => products()
             .iter()
@@ -727,6 +735,12 @@ pub fn report(kind: ReportKind, from: &str, to: &str) -> Vec<Vec<String>> {
             .filter(|r| visible(&r[2]))
             .collect(),
     };
+    if kind == ReportKind::Returns {
+        for row in &mut rows { row.push("0".into()); }
+    }
+    if kind == ReportKind::Stock {
+        for row in &mut rows { row.extend(["0".into(), "Aktif".into()]); }
+    }
     if matches!(kind, ReportKind::Payments | ReportKind::Returns) {
         rows.retain(|r| visible(&r[3]));
     }
@@ -831,6 +845,9 @@ fn stock_cards() -> Vec<Vec<String>> {
             "0".into(),
             balance.to_string(),
         ]);
+    }
+    for row in &mut rows {
+        row.extend([String::new(), String::new(), "Operator contoh".into(), "0".into(), "0".into()]);
     }
     rows.reverse();
     rows
@@ -1026,7 +1043,7 @@ pub fn seed(pool: &Pool) -> Result<(), String> {
             .query_first("SELECT id FROM sales WHERE invoice_no='CTH-JL-009'")
             .map_err(|e| e.to_string())?
             .ok_or("Faktur retur contoh tidak ditemukan")?;
-        operations::return_invoice(pool, true, id, "Kemasan rusak, retur contoh", operator)?;
+        operations::return_invoice(pool, true, id, "Barang layak jual, retur contoh", operator)?;
     }
     let pending_exists: Option<i32> = conn
         .exec_first(
